@@ -8,6 +8,8 @@ All releases tested on the HP EliteBook 840 G8 (Synaptics 06cb:00f0, macOS Tahoe
   `sudo launchctl kickstart -k system/io.github.labrouss.ridgekey` brought the sensor back.
   - The daemon releases the sensor before sleep and reopens it after wake
     (`IORegisterForSystemPower`), never in the middle of a running operation.
+  - While asleep (S0ix keeps the daemon running, but the sensor drops off USB), the lock-screen
+    unlock and other sensor requests wait and run right after the reopen.
   - An operation that hits a USB error closes, waits, reopens the sensor and retries once.
   - A listener that does not stop within 5 s is abandoned and the sensor reopened, so it can no
     longer block sudo, unlock or admin dialogs.

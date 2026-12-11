@@ -287,10 +287,11 @@ Modern Standby) can leave that USB handle dead. `ridgekeyd` watches sleep and wa
 
 | When | What the daemon does |
 |---|---|
-| Going to sleep | cancels the listener so no handle crosses the sleep (sleep waits at most 3 s) |
+| Going to sleep | cancels the listener and the lock-screen unlock wait so no handle crosses the sleep (sleep waits at most 3 s) |
+| While asleep | in S0ix the daemon keeps running but the sensor drops off USB: requests that need the sensor wait (`… waits until wake`) and run right after the reopen. Cancelled or disconnected ones are dropped |
 | Woken up | after 1 s, reopens the sensor - a fresh libfprint/libusb context, like a restart. A running sudo, unlock, admin or enroll operation is never interrupted: the reopen waits until it ends |
-| An operation hits a USB error | gusb's `NO_DEVICE`, `IO`, `NOT_SUPPORTED` (stall) or `FAILED`, or libfprint's `REMOVED`/`PROTO`: closes, waits 1 s, reopens and retries **once** - for opening the sensor, matching and the enroll/delete confirmation, where repeating is harmless |
-| The listener does not stop within 5 s | gives up on it (it can no longer trigger actions) and reopens the sensor, so a dead handle never blocks sudo, unlock or admin dialogs |
+| An operation hits a USB error | gusb's `NO_DEVICE`, `IO`, `INTERNAL` (e.g. `Entity not found [-5]`), `NOT_SUPPORTED` (stall) or `FAILED`, or libfprint's `REMOVED`/`PROTO`: closes, waits 1 s, reopens and retries **once** - for opening the sensor, matching and the enroll/delete confirmation, where repeating is harmless |
+| The listener or unlock wait does not stop within 5 s | gives up on it (it can no longer trigger actions; the agent is told to ask again) and reopens the sensor, so a dead handle never blocks sudo, unlock or admin dialogs |
 
 Log lines: `wake: reopening the sensor`, `sensor reopened (after wake): <name>`, and
 `… sensor not responding (…) - reopening it and trying once more`.

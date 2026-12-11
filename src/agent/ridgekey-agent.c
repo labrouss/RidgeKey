@@ -431,7 +431,9 @@ handle_reply (xpc_object_t reply, unsigned gen)
   else if (!strcmp (err, RK_ERR_FAILED))
     retry_later (gen, 1);                  /* bad scans or a sensor hiccup: try again shortly */
   else if (!strcmp (err, RK_ERR_BUSY))
-    retry_later (gen, 3);
+    retry_later (gen, 3);                  /* also: ridgekeyd paused us for sleep */
+  else if (!strcmp (err, RK_ERR_NO_DEVICE))
+    retry_later (gen, 5);                  /* the sensor is back on USB shortly after wake */
   else if (!strcmp (err, RK_ERR_CANCELLED))
     ;                                      /* we cancelled because the screen was unlocked */
   else
