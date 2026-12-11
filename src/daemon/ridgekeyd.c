@@ -7,7 +7,14 @@
  *                 Replies and events are sent from the main thread (XPC is thread-safe).
  *
  * One sensor operation at a time. The sensor is opened for each operation and closed
- * afterwards (POWER_DOWN), which also makes sleep/wake a non-issue.
+ * afterwards (POWER_DOWN). The finger-action listener is the exception: it keeps an identify
+ * running while idle. Sleep/wake (S3 or S0ix) can leave that libusb handle dead, so:
+ *   - before sleep the listener is cancelled; after wake the sensor is reopened (a fresh
+ *     libfprint context, i.e. a fresh libusb) as soon as no operation is running,
+ *   - an operation that fails with a USB-level error closes, waits, reopens and retries once,
+ *   - a listener that does not stop within RK_LISTEN_STOP_WAIT s is abandoned and the sensor
+ *     reopened, so a stuck handle can never block sudo, unlock or admin dialogs.
+ * A running identify, verify, enroll or delete is never interrupted for a reopen.
  *
  * Safety: never calls fp_device_clear_storage(). Deletes only prints recorded in the store.
  * The bundled libfprint additionally refuses BMKT_CMD_DEL_FULL_DB (patch 0001).
@@ -34,10 +41,14 @@
 #include "actions.h"
 #include "peer.h"
 #include "prompt.h"
+#include "power.h"
 #include "secret.h"
 #include "store.h"
 
 #define RK_MAX_RETRIES          3
+#define RK_REOPEN_DELAY_MS      1000   /* after a USB error: wait before reopening the sensor */
+#define RK_WAKE_SETTLE_MS       1000   /* after wake: let USB re-enumerate before reopening */
+#define RK_LISTEN_STOP_WAIT     5      /* s: a listener that does not stop is abandoned */
 #define RK_TIMEOUT_MATCH_DEF    30
 #define RK_TIMEOUT_MATCH_MAX    RK_TIMEOUT_MAX_SECONDS
 #define RK_TIMEOUT_ENROLL       180
@@ -162,6 +173,10 @@ typedef struct {
   FpFinger      tap_finger;
   guint         tap_timer;
 
+  gboolean      reopened;       /* already closed/reopened once after a USB error */
+  guint         reopen_timer;
+  gboolean      abandoned;      /* stuck listener given up on: callbacks only clean up */
+
   GError       *error;          /* final error, if any */
   const char   *err_code;       /* overrides the code derived from error */
 } Op;
@@ -172,6 +187,9 @@ static Op        *current;
 static gboolean   quitting;
 
 static void op_finish (Op *op, GError *error);
+static FpDevice *pick_device (void);
+static void on_opened (GObject *src, GAsyncResult *res, gpointer data);
+static void on_finger_status (GObject *obj, GParamSpec *pspec, gpointer data);
 static void op_run_identify (Op *op);
 static void purge_next (Op *op);
 
@@ -190,6 +208,17 @@ static void tap_arm (Op *op);
 static GQueue deferred = G_QUEUE_INIT;   /* requests that arrived while listening */
 static guint  listen_failures;           /* consecutive listener errors -> back off */
 static gboolean handle_request (gpointer data);
+
+/* sleep / wake / reopen (see the comment at the top) */
+static gboolean   asleep;          /* between WillSleep and HasPoweredOn: do not listen */
+static gboolean   sleep_ack_pending;
+static gboolean   reset_pending;   /* reopen the sensor as soon as no operation runs */
+static gboolean   resetting;       /* inside sensor_reset(): requests wait in `deferred` */
+static guint      reset_timer;
+static guint      listen_watchdog;
+static GPtrArray *stale_contexts;  /* kept alive for abandoned listeners */
+static void sensor_reset (const char *why);
+static void resume_after_reset (void);
 
 static const char *
 error_code (Op *op, const GError *e)
@@ -218,6 +247,8 @@ op_free (Op *op)
 {
   if (op->timeout_id)
     g_source_remove (op->timeout_id);
+  if (op->reopen_timer)
+    g_source_remove (op->reopen_timer);
   if (op->finger_handler)
     g_signal_handler_disconnect (op->dev, op->finger_handler);
   g_clear_object (&op->cancel);
@@ -241,6 +272,17 @@ op_free (Op *op)
 static void
 op_complete (Op *op)
 {
+  if (op->abandoned)               /* a stuck listener that finally returned: just clean up */
+    {
+      g_message ("abandoned listener finished");
+      op_free (op);
+      return;
+    }
+  if (op->kind == OP_LISTEN && listen_watchdog)
+    {
+      g_source_remove (listen_watchdog);
+      listen_watchdog = 0;
+    }
   if (op->error)
     {
       const char *code = error_code (op, op->error);
@@ -270,18 +312,33 @@ op_complete (Op *op)
   current = NULL;
   op_free (op);
 
+  if (sleep_ack_pending)
+    {
+      sleep_ack_pending = FALSE;
+      rk_power_sleep_ready ();
+    }
   if (quitting)
     {
       g_main_loop_quit (loop);
       return;
     }
-  /* Requests that interrupted the listener run now; otherwise resume listening. */
+  if (reset_pending && !asleep)
+    sensor_reset ("after the operation that was running at wake-up");
+  resume_after_reset ();
+}
+
+/* Requests that interrupted the listener (or a reopen) run now; otherwise resume listening. */
+static void
+resume_after_reset (void)
+{
+  if (current)
+    return;
   if (!g_queue_is_empty (&deferred))
     {
       while (!g_queue_is_empty (&deferred))
         run_on_main (handle_request, g_queue_pop_head (&deferred));
     }
-  else
+  else if (!asleep)
     listen_schedule (listen_failures ? MIN (60000u, 2000u << MIN (listen_failures, 5u)) : 400);
 }
 
@@ -296,10 +353,106 @@ on_closed (GObject *src, GAsyncResult *res, gpointer data)
   op_complete (op);
 }
 
+/* USB-level failures: the handle died (sleep/wake, reset, re-enumeration). gusb maps libusb's
+ * NO_DEVICE/BUSY -> NO_DEVICE, IO/PIPE -> IO, a transfer stall -> NOT_SUPPORTED and a failed
+ * transfer -> FAILED. A sensor that lost its state answers with protocol errors. */
+static gboolean
+usb_gone (const GError *e)
+{
+  static GQuark gusb;
+
+  if (!e)
+    return FALSE;
+  if (!gusb)
+    gusb = g_quark_from_static_string ("g-usb-device-error-quark");
+  if (e->domain == gusb)
+    return e->code == 4 /* NO_DEVICE */ || e->code == 1 /* IO */ ||
+           e->code == 3 /* NOT_SUPPORTED */ || e->code == 8 /* FAILED */;
+  if (e->domain == FP_DEVICE_ERROR)
+    return e->code == FP_DEVICE_ERROR_REMOVED || e->code == FP_DEVICE_ERROR_PROTO;
+  return FALSE;
+}
+
+/* Retry once after reopening? Only where repeating is harmless: opening the sensor (nothing
+ * happened yet), matching (the user touches again) and the enroll/delete confirmation. */
+static gboolean
+op_may_reopen (Op *op, const GError *e)
+{
+  if (op->reopened || op->kind == OP_LISTEN || !usb_gone (e) ||
+      (op->cancel && g_cancellable_is_cancelled (op->cancel)))
+    return FALSE;
+  if (!op->opened || op->confirm)
+    return TRUE;
+  return op->kind == OP_VERIFY || op->kind == OP_IDENTIFY ||
+         op->kind == OP_UNLOCK || op->kind == OP_AUTHORIZE;
+}
+
+static gboolean
+op_reopen (gpointer data)
+{
+  Op *op = data;
+  FpDevice *dev;
+
+  op->reopen_timer = 0;
+  if (g_cancellable_is_cancelled (op->cancel))
+    {
+      op_finish (op, g_error_new (G_IO_ERROR, G_IO_ERROR_CANCELLED, "cancelled while reopening the sensor"));
+      return G_SOURCE_REMOVE;
+    }
+  sensor_reset ("after a USB error");
+  dev = pick_device ();
+  if (!dev)
+    {
+      op->err_code = RK_ERR_NO_DEVICE;
+      op_finish (op, g_error_new (G_IO_ERROR, G_IO_ERROR_NOT_FOUND,
+                                  "the sensor did not come back after reopening it"));
+      return G_SOURCE_REMOVE;
+    }
+  op->dev = dev;
+  op->finger_handler = g_signal_connect (dev, "notify::finger-status", G_CALLBACK (on_finger_status), op);
+  op->retries = 0;
+  fp_device_open (dev, op->cancel, on_opened, op);
+  return G_SOURCE_REMOVE;
+}
+
+static void
+on_closed_for_reopen (GObject *src, GAsyncResult *res, gpointer data)
+{
+  Op *op = data;
+  g_autoptr(GError) err = NULL;
+
+  if (!fp_device_close_finish (FP_DEVICE (src), res, &err))
+    g_debug ("closing the dead handle: %s", err->message);
+  op->reopen_timer = g_timeout_add (RK_REOPEN_DELAY_MS, op_reopen, op);
+}
+
 /* Takes ownership of error (may be NULL). */
 static void
 op_finish (Op *op, GError *error)
 {
+  if (error && !op->error && op_may_reopen (op, error))
+    {
+      g_warning ("%s for %s: sensor not responding (%s) - reopening it and trying once more",
+                 op_names[op->kind], op->username ?: "-", error->message);
+      g_error_free (error);
+      op->reopened = TRUE;
+      if (op->finger_handler)
+        {
+          g_signal_handler_disconnect (op->dev, op->finger_handler);
+          op->finger_handler = 0;
+        }
+      if (op->opened)
+        {
+          op->opened = FALSE;
+          fp_device_close (op->dev, NULL, on_closed_for_reopen, op);
+        }
+      else
+        op->reopen_timer = g_timeout_add (RK_REOPEN_DELAY_MS, op_reopen, op);
+      return;
+    }
+  if (error && op->kind == OP_LISTEN && usb_gone (error) && !g_cancellable_is_cancelled (op->cancel))
+    reset_pending = TRUE;        /* the listener's handle died: reopen before listening again */
+
   if (error && !op->error)
     op->error = error;
   else if (error)
@@ -1239,6 +1392,51 @@ static xpc_connection_t agent_conn;     /* the verified agent of agent_uid, for 
 static uid_t            agent_uid = RK_NO_CONSOLE_USER;
 static guint            listen_timer;
 
+static gboolean
+listen_watchdog_fire (gpointer unused)
+{
+  Op *op = current;
+
+  listen_watchdog = 0;
+  if (!op || op->kind != OP_LISTEN)
+    return G_SOURCE_REMOVE;
+  /* The cancelled identify never returned: the USB handle is dead (typically after wake).
+   * Give up on it - its callbacks only clean up later - and reopen the sensor. */
+  g_warning ("the sensor did not stop listening within %d s - reopening it", RK_LISTEN_STOP_WAIT);
+  op->abandoned = TRUE;
+  if (!stale_contexts)
+    stale_contexts = g_ptr_array_new_with_free_func (g_object_unref);
+  g_ptr_array_add (stale_contexts, g_object_ref (ctx));
+  current = NULL;
+  if (sleep_ack_pending)
+    {
+      sleep_ack_pending = FALSE;
+      rk_power_sleep_ready ();
+    }
+  if (quitting)
+    {
+      g_main_loop_quit (loop);
+      return G_SOURCE_REMOVE;
+    }
+  if (asleep)
+    reset_pending = TRUE;            /* reopen after wake */
+  else
+    sensor_reset ("after a stuck listener");
+  resume_after_reset ();
+  return G_SOURCE_REMOVE;
+}
+
+/* Cancels the listener; if it does not finish in time, listen_watchdog_fire takes over. */
+static void
+listen_cancel (void)
+{
+  if (!current || current->kind != OP_LISTEN)
+    return;
+  g_cancellable_cancel (current->cancel);
+  if (!listen_watchdog)
+    listen_watchdog = g_timeout_add_seconds (RK_LISTEN_STOP_WAIT, listen_watchdog_fire, NULL);
+}
+
 static void
 listen_stop (void)
 {
@@ -1247,8 +1445,87 @@ listen_stop (void)
       g_source_remove (listen_timer);
       listen_timer = 0;
     }
+  listen_cancel ();
+}
+
+/* ------------------------------------------------------------------------------------------ */
+/* reopening the sensor (sleep/wake)                                                          */
+
+/* Replaces the libfprint context - a fresh libusb context and device list, the same as a
+ * daemon restart. Only call when no sensor handle is open. Enumeration runs the main loop;
+ * requests arriving meanwhile wait in `deferred` (see handle_request). */
+static void
+sensor_reset (const char *why)
+{
+  FpContext *old = ctx;
+  GPtrArray *devs;
+
+  reset_pending = FALSE;
+  if (reset_timer)
+    {
+      g_source_remove (reset_timer);
+      reset_timer = 0;
+    }
+  resetting = TRUE;
+  ctx = fp_context_new ();
+  g_clear_object (&old);
+  devs = fp_context_get_devices (ctx);
+  resetting = FALSE;
+  listen_failures = 0;
+  g_message ("sensor reopened (%s): %s", why,
+             devs && devs->len ? fp_device_get_name (g_ptr_array_index (devs, 0)) : "no sensor found");
+}
+
+static gboolean
+reset_try (gpointer unused)
+{
+  reset_timer = 0;
+  if (!reset_pending || asleep)
+    return G_SOURCE_REMOVE;
+  if (current)
+    {
+      /* Never under a running identify/enroll/delete: op_complete reopens when it ends.
+       * The listener is the exception - it is what holds the stale handle. */
+      listen_cancel ();
+      return G_SOURCE_REMOVE;
+    }
+  sensor_reset ("after wake");
+  resume_after_reset ();
+  return G_SOURCE_REMOVE;
+}
+
+static void
+on_will_sleep (gpointer unused)
+{
+  asleep = TRUE;
+  if (listen_timer)
+    {
+      g_source_remove (listen_timer);
+      listen_timer = 0;
+    }
   if (current && current->kind == OP_LISTEN)
-    g_cancellable_cancel (current->cancel);
+    {
+      g_message ("sleep: releasing the sensor");
+      sleep_ack_pending = TRUE;      /* acknowledged in op_complete / the watchdog */
+      listen_cancel ();
+    }
+  else
+    {
+      if (current)
+        g_message ("sleep: %s is running; it ends by itself", op_names[current->kind]);
+      rk_power_sleep_ready ();
+    }
+}
+
+static void
+on_did_wake (gpointer unused)
+{
+  asleep = FALSE;
+  reset_pending = TRUE;
+  g_message ("wake: reopening the sensor in %d ms", RK_WAKE_SETTLE_MS);
+  if (reset_timer)
+    g_source_remove (reset_timer);
+  reset_timer = g_timeout_add (RK_WAKE_SETTLE_MS, reset_try, NULL);
 }
 
 static gboolean
@@ -1262,8 +1539,17 @@ listen_try (gpointer data)
   g_autoptr(GPtrArray) gallery = NULL;
 
   listen_timer = 0;
-  if (current || quitting || !g_queue_is_empty (&deferred))
+  if (current || quitting || asleep || resetting || !g_queue_is_empty (&deferred))
     return G_SOURCE_REMOVE;
+  if (reset_pending)
+    {
+      sensor_reset ("before listening");
+      if (!g_queue_is_empty (&deferred))
+        {
+          resume_after_reset ();          /* requests first; listening resumes after them */
+          return G_SOURCE_REMOVE;
+        }
+    }
   if (cs.uid == RK_NO_CONSOLE_USER || cs.locked || !agent_conn || agent_uid != cs.uid)
     return G_SOURCE_REMOVE;
   rules = actions_load (cs.uid);
@@ -1300,6 +1586,8 @@ listen_schedule (guint delay_ms)
 static void
 send_action (Op *op, const RkRule *rule, double held, FpFinger finger)
 {
+  if (op->abandoned)
+    return;
   xpc_object_t ev;
 
   if (!agent_conn || agent_uid != op->uid)
@@ -1775,16 +2063,31 @@ handle_request (gpointer data)
 {
   Request *r = data;
   const char *op = xpc_dictionary_get_string (r->msg, RK_KEY_OP);
-
-  /* Anything that needs the sensor interrupts the finger-action listener and runs right after. */
-  if (op && current && current->kind == OP_LISTEN &&
+  gboolean sensor = op &&
       (strcmp (op, RK_OP_ENROLL) == 0 || strcmp (op, RK_OP_VERIFY) == 0 ||
        strcmp (op, RK_OP_IDENTIFY) == 0 || strcmp (op, RK_OP_DELETE) == 0 ||
        strcmp (op, RK_OP_PURGE) == 0 || strcmp (op, RK_OP_UNLOCK) == 0 ||
-       strcmp (op, RK_OP_AUTHORIZE) == 0 || strcmp (op, RK_OP_ACTIONS_SET) == 0))
+       strcmp (op, RK_OP_AUTHORIZE) == 0 || strcmp (op, RK_OP_ACTIONS_SET) == 0);
+
+  /* The sensor is being reopened (this runs inside its enumeration): wait for it. */
+  if (resetting)
     {
       g_queue_push_tail (&deferred, r);
-      g_cancellable_cancel (current->cancel);
+      return G_SOURCE_REMOVE;
+    }
+  /* Anything that needs the sensor interrupts the finger-action listener and runs right after. */
+  if (sensor && current && current->kind == OP_LISTEN)
+    {
+      g_queue_push_tail (&deferred, r);
+      listen_cancel ();
+      return G_SOURCE_REMOVE;
+    }
+  /* Woke up and not reopened yet (e.g. a touch on the lock screen right after wake). */
+  if (sensor && reset_pending && !current && !asleep)
+    {
+      sensor_reset ("before a request after wake");
+      g_queue_push_tail (&deferred, r);  /* run in order with any that arrived meanwhile */
+      resume_after_reset ();
       return G_SOURCE_REMOVE;
     }
 
@@ -1912,7 +2215,9 @@ on_signal (gpointer data)
 {
   g_message ("signal received, shutting down");
   quitting = TRUE;
-  if (current)
+  if (current && current->kind == OP_LISTEN)
+    listen_cancel ();                         /* the watchdog quits if it is stuck */
+  else if (current)
     g_cancellable_cancel (current->cancel);   /* quits after the sensor is closed */
   else
     g_main_loop_quit (loop);
@@ -2033,6 +2338,7 @@ main (int argc, char **argv)
   });
   xpc_connection_resume (listener);
   console_watch (on_console_changed, NULL);
+  rk_power_watch (on_will_sleep, on_did_wake, NULL);
 
   g_message ("ridgekeyd %s listening on %s (%s)", RK_VERSION, RK_SERVICE_NAME,
              pick_device () ? fp_device_get_name (pick_device ()) : "no sensor yet");
@@ -2040,6 +2346,7 @@ main (int argc, char **argv)
 
   xpc_connection_cancel (listener);
   g_main_loop_unref (loop);
+  g_clear_pointer (&stale_contexts, g_ptr_array_unref);
   g_object_unref (ctx);
   g_message ("ridgekeyd stopped");
   return 0;

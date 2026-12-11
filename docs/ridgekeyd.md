@@ -276,8 +276,24 @@ app shows a "Confirm it is you" sheet. Three wrong passwords lock that user's pa
 - It deletes only prints in its own record, one at a time (`DEL_USER_FP`).
 - Verify and identify only accept matches against RidgeKey's own prints. A Windows Hello or BIOS
   print on the same sensor gives "no match", even though the sensor recognises it.
-- The sensor is opened for each operation and closed afterwards, which powers it down and
-  survives sleep/wake. Operations run one at a time; a second request gets `busy`.
+- The sensor is opened for each operation and closed afterwards, which powers it down.
+  Operations run one at a time; a second request gets `busy`.
+
+### Sleep and wake
+
+The finger-action listener keeps an identify open while the Mac is idle, and sleep (S3 or S0ix
+Modern Standby) can leave that USB handle dead. `ridgekeyd` watches sleep and wake
+(`IORegisterForSystemPower`):
+
+| When | What the daemon does |
+|---|---|
+| Going to sleep | cancels the listener so no handle crosses the sleep (sleep waits at most 3 s) |
+| Woken up | after 1 s, reopens the sensor - a fresh libfprint/libusb context, like a restart. A running sudo, unlock, admin or enroll operation is never interrupted: the reopen waits until it ends |
+| An operation hits a USB error | gusb's `NO_DEVICE`, `IO`, `NOT_SUPPORTED` (stall) or `FAILED`, or libfprint's `REMOVED`/`PROTO`: closes, waits 1 s, reopens and retries **once** - for opening the sensor, matching and the enroll/delete confirmation, where repeating is harmless |
+| The listener does not stop within 5 s | gives up on it (it can no longer trigger actions) and reopens the sensor, so a dead handle never blocks sudo, unlock or admin dialogs |
+
+Log lines: `wake: reopening the sensor`, `sensor reopened (after wake): <name>`, and
+`… sensor not responding (…) - reopening it and trying once more`.
 
 ## XPC protocol
 

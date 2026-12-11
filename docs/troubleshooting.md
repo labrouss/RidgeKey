@@ -16,7 +16,7 @@ nav_order: 8
 | Row | Should say | If not |
 |---|---|---|
 | ridgekeyd | the version | RidgeKey is not running - reinstall, or see Terminal below |
-| Sensor | your reader's name | no supported reader found - check it is connected; after sleep wait a few seconds and click ⟳ |
+| Sensor | your reader's name | no supported reader found - check it is connected; right after wake RidgeKey reopens the sensor (about a second), then click ⟳ |
 | Fingerprints / Lock-screen password / Fingerprint for sudo | ✓ | open that pane and set it up |
 
 **Test my fingerprint** (Overview) checks the reader and your prints in one go.
@@ -32,6 +32,7 @@ tail -20 ~/Library/Logs/RidgeKey-agent.log           # lock screen / finger acti
 | `ridgekeyctl status` says | Meaning / fix |
 |---|---|
 | `cannot reach ridgekeyd` | daemon not running: `sudo launchctl kickstart -k system/io.github.labrouss.ridgekey`, or reinstall |
+| Sensor stops working after sleep | 1.1.2+ reopens it on wake by itself. Check the log for `wake: reopening the sensor` and `sensor reopened` in `/Library/Logs/RidgeKey/ridgekeyd.log`; if they are missing or it still fails, the restart above fixes it - please [report it](https://github.com/labrouss/RidgeKey/issues/new) with the log |
 | `sensor: none found` | no supported reader on USB - check `ioreg -p IOUSB -l -w0 \| grep -E '"idVendor"\|"idProduct"'` against `supported-devices.txt`; after sleep, wait a few seconds |
 | `(busy)` | another fingerprint request is running (e.g. sudo waiting) |
 

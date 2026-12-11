@@ -2,6 +2,16 @@
 
 All releases tested on the HP EliteBook 840 G8 (Synaptics 06cb:00f0, macOS Tahoe).
 
+## 1.1.2 - Sleep and wake
+- The sensor keeps working after sleep, including S0ix (Modern Standby / Deep Idle). Before:
+  the finger-action listener held a USB handle across sleep that was dead afterwards, and only
+  `sudo launchctl kickstart -k system/io.github.labrouss.ridgekey` brought the sensor back.
+  - The daemon releases the sensor before sleep and reopens it after wake
+    (`IORegisterForSystemPower`), never in the middle of a running operation.
+  - An operation that hits a USB error closes, waits, reopens the sensor and retries once.
+  - A listener that does not stop within 5 s is abandoned and the sensor reopened, so it can no
+    longer block sudo, unlock or admin dialogs.
+
 ## 1.1.1 - Fix
 - App: the sidebar did not respond to clicks in 1.1.0 (the update badge hid each row's selection
   tag).
