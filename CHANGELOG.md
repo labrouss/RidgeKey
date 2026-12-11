@@ -13,6 +13,9 @@ All releases tested on the HP EliteBook 840 G8 (Synaptics 06cb:00f0, macOS Tahoe
   - An operation that hits a USB error closes, waits, reopens the sensor and retries once.
   - A listener that does not stop within 5 s is abandoned and the sensor reopened, so it can no
     longer block sudo, unlock or admin dialogs.
+- RidgeKey Agent reconnects when the service is unloaded and loaded again (`launchctl bootout` /
+  `bootstrap`, upgrades). Before, finger actions and the lock-screen unlock stayed silent until
+  the agent itself restarted.
 
 ## 1.1.1 - Fix
 - App: the sidebar did not respond to clicks in 1.1.0 (the update badge hid each row's selection

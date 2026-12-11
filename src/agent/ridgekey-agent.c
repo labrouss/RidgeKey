@@ -600,6 +600,51 @@ say_hello (void)
   xpc_release (hello);
 }
 
+/* Connects to ridgekeyd. INTERRUPTED = it restarted (launchd still has the service): say hello
+ * again. INVALID = the service was unloaded (launchctl bootout, an upgrade): this connection is
+ * dead for good, so make a new one - otherwise finger actions and the lock screen stay silent
+ * until the agent itself restarts. */
+static void
+connect_daemon (void)
+{
+  xpc_connection_t c = xpc_connection_create_mach_service (RK_SERVICE_NAME, q,
+                                                           XPC_CONNECTION_MACH_SERVICE_PRIVILEGED);
+  conn = c;
+  xpc_connection_set_event_handler (c, ^(xpc_object_t ev) {
+    static int reported;
+
+    if (ev == XPC_ERROR_CONNECTION_INTERRUPTED)
+      {
+        /* ridgekeyd restarted: introduce ourselves again (finger actions are sent to us) */
+        logf_ ("ridgekeyd restarted");
+        dispatch_after (dispatch_time (DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC), q, ^{ say_hello (); });
+      }
+    else if (ev == XPC_ERROR_CONNECTION_INVALID)
+      {
+        if (c != conn)
+          return;                          /* an old connection we already replaced */
+        if (!reported++)
+          logf_ ("ridgekeyd was unloaded - reconnecting every 5 s until it is back");
+        dispatch_after (dispatch_time (DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC), q, ^{
+          if (c != conn)
+            return;
+          connect_daemon ();               /* replies on c arrive as errors and retry on the new one */
+          xpc_release (c);
+          say_hello ();
+        });
+      }
+    else if (xpc_get_type (ev) == XPC_TYPE_DICTIONARY)
+      {
+        const char *name = xpc_dictionary_get_string (ev, RK_KEY_EVENT);
+
+        reported = 0;
+        if (name && strcmp (name, RK_EV_ACTION) == 0)
+          handle_action (ev);
+      }
+  });
+  xpc_connection_resume (c);
+}
+
 int
 main (int argc, char **argv)
 {
@@ -659,23 +704,7 @@ main (int argc, char **argv)
   CFRelease (ax_opts);
 
   q = dispatch_queue_create ("io.github.labrouss.ridgekey.agent", DISPATCH_QUEUE_SERIAL);
-  conn = xpc_connection_create_mach_service (RK_SERVICE_NAME, q, XPC_CONNECTION_MACH_SERVICE_PRIVILEGED);
-  xpc_connection_set_event_handler (conn, ^(xpc_object_t ev) {
-    if (ev == XPC_ERROR_CONNECTION_INTERRUPTED)
-      {
-        /* ridgekeyd restarted: introduce ourselves again (finger actions are sent to us) */
-        logf_ ("ridgekeyd restarted");
-        dispatch_after (dispatch_time (DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC), q, ^{ say_hello (); });
-      }
-    else if (xpc_get_type (ev) == XPC_TYPE_DICTIONARY)
-      {
-        const char *name = xpc_dictionary_get_string (ev, RK_KEY_EVENT);
-
-        if (name && strcmp (name, RK_EV_ACTION) == 0)
-          handle_action (ev);
-      }
-  });
-  xpc_connection_resume (conn);
+  connect_daemon ();
 
   /* Ask ridgekeyd to check us now, so a signature/permission problem shows up in both logs
    * at login instead of at the first lock. This also registers us for finger actions. */
