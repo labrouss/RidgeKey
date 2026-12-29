@@ -1,0 +1,29 @@
+--- a/libfprint/meson.build
++++ b/libfprint/meson.build
+@@ -322,7 +322,7 @@
+     dependencies: libfprint_private_dep,
+     link_with: libfprint_drivers,
+     install: false,
+-    link_args: ['-Wl,--disable-new-dtags'],
++    link_args: host_machine.system() == 'darwin' ? [] : ['-Wl,--disable-new-dtags'],
+ )
+
+ udev_hwdb_generator = custom_target('udev-hwdb',
+@@ -338,7 +338,7 @@
+     dependencies: libfprint_private_dep,
+     link_with: libfprint_drivers,
+     install: false,
+-    link_args: ['-Wl,--disable-new-dtags'],
++    link_args: host_machine.system() == 'darwin' ? [] : ['-Wl,--disable-new-dtags'],
+ )
+
+ metainfo_generator = custom_target('metainfo',
+@@ -356,7 +356,7 @@
+         dependencies: libfprint_private_dep,
+         link_with: libfprint_drivers,
+         install: false,
+-        link_args: ['-Wl,--disable-new-dtags'],
++        link_args: host_machine.system() == 'darwin' ? [] : ['-Wl,--disable-new-dtags'],
+     )
+
+     custom_target('udev-rules',

@@ -1,5 +1,5 @@
 # RidgeKey - macOS build: libfprint stack (patched) + ridgekeyd + ridgekeyctl
-# Builds libusb + GLib + gusb + patched libfprint (synaptics only) and RidgeKey on an Intel macOS
+# Builds libusb + GLib + gusb + patched libfprint (match-on-chip drivers) and RidgeKey on an Intel macOS
 # runner and publishes a relocatable bundle with an installer.
 #
 # Push a tag  libfprint-macos-<anything>  to also attach the bundle to a GitHub Release.
@@ -32,9 +32,6 @@ on:
       - '.github/workflows/macos-build.yml'
   workflow_dispatch:
     inputs:
-      libfprint_tag:
-        description: libfprint tag (gitlab.freedesktop.org/libfprint/libfprint)
-        default: v1.94.10
       glib_tag:
         description: GLib tag
         default: '2.84.0'
@@ -66,7 +63,6 @@ jobs:
     runs-on: macos-15-intel
     timeout-minutes: 60
     env:
-      LIBFPRINT_TAG: ${{ inputs.libfprint_tag || 'v1.94.10' }}
       GLIB_TAG: ${{ inputs.glib_tag || '2.84.0' }}
       GUSB_TAG: ${{ inputs.gusb_tag || '0.3.10' }}
       FORCE_PKGCONF: '1'
