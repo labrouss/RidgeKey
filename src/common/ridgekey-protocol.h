@@ -97,6 +97,10 @@
 /* operations */
 #define RK_OP_STATUS    "status"    /* anyone */
 #define RK_OP_LIST      "list"      /* own user, root: any */
+#define RK_OP_VALIDITY_VERIFY "validity-verify"
+#define RK_KEY_VALIDITY_STATE "validity-state"
+#define RK_KEY_PRODUCT_NAME "product-name"
+#define RK_KEY_PRODUCT_SERIAL "product-serial"
 #define RK_OP_ENROLL    "enroll"    /* own user, root: any */
 #define RK_OP_VERIFY    "verify"    /* own user, root: any - matches only that user's prints */
 #define RK_OP_IDENTIFY  "identify"  /* root only - matches every RidgeKey user's prints */

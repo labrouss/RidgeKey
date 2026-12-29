@@ -272,6 +272,7 @@ log "RidgeKey $RK_VER (ridgekeyd, ridgekeyctl)"
 rm -rf "$WORK/ridgekey-build"
 run meson setup "$WORK/ridgekey-build" "$REPO/src" --prefix="$PREFIX" --libdir=lib --buildtype=debugoptimized
 run meson compile -C "$WORK/ridgekey-build"
+run bash "$REPO/tests/validity/run.sh"
 run meson install -C "$WORK/ridgekey-build" --quiet
 
 log "Bundle $BUNDLE_NAME"
