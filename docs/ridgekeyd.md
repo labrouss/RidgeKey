@@ -246,7 +246,8 @@ Or in the app: **Finger Actions**.
 
 | Operation | Who |
 |---|---|
-| status | anyone |
+| status | anyone. For Validity, also reports `validity-state` (missing, configured or incomplete) |
+| validity-verify | trusted client for the unlocked console administrator, with login password and matching device ID. Only accepts a missing configuration |
 | list, verify | the user themselves (caller's effective uid); root for anyone |
 | **enroll, delete** | the user, through a **trusted client**, after **confirming**: an already enrolled finger of theirs, or their login password. Root: anyone, no confirmation |
 | **password-set, password-clear** | the user, through a **trusted client** (set also checks the password); root for anyone |
@@ -292,6 +293,11 @@ Modern Standby) can leave that USB handle dead. `ridgekeyd` watches sleep and wa
 | Woken up | after 1 s, reopens the sensor - a fresh libfprint/libusb context, like a restart. A running sudo, unlock, admin or enroll operation is never interrupted: the reopen waits until it ends |
 | An operation hits a USB error | gusb's `NO_DEVICE`, `IO`, `INTERNAL` (e.g. `Entity not found [-5]`), `NOT_SUPPORTED` (stall) or `FAILED`, or libfprint's `REMOVED`/`PROTO`: closes, waits 1 s, reopens and retries **once** - for opening the sensor, matching and the enroll/delete confirmation, where repeating is harmless |
 | The listener or unlock wait does not stop within 5 s | gives up on it (it can no longer trigger actions; the agent is told to ask again) and reopens the sensor, so a dead handle never blocks sudo, unlock or admin dialogs |
+
+With a single Validity `06cb:009a` reader, sleep also cancels pending verify and identify
+operations. The daemon releases the idle USB context, then probes immediately on wake
+when idle. If no device appears, it waits one second and retries once. It never retries
+a pairing identity check automatically.
 
 Log lines: `wake: reopening the sensor`, `sensor reopened (after wake): <name>`, and
 `… sensor not responding (…) - reopening it and trying once more`.
