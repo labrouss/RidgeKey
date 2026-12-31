@@ -168,7 +168,10 @@ struct OverviewView: View {
                 if !model.sensor.isEmpty {
                     LabeledContent("Reader", value: "\(model.sensorDriver) driver"
                                    + (model.sensorID.isEmpty ? "" : " · \(model.sensorID)"))
-                    if model.sensorDriver != "synaptics" {
+                    if model.sensorDriver == "validity" {
+                        Text("Experimental driver tested on USB 06cb:009a. Check pairing in Fingerprints.")
+                            .font(.footnote).foregroundStyle(.secondary)
+                    } else if model.sensorDriver != "synaptics" {
                         Text("This reader's driver has not been tested with RidgeKey yet. If it works "
                              + "(or not), please report it on GitHub with the reader ID above.")
                             .font(.footnote).foregroundStyle(.secondary)
@@ -206,6 +209,9 @@ struct FingerprintsView: View {
 
     var body: some View {
         Form {
+            if model.sensorDriver == "validity" {
+                ValiditySetup().id(model.sensorID)
+            }
             Section("Enrolled") {
                 if model.fingers.isEmpty {
                     Text("No fingerprints enrolled yet.").foregroundStyle(.secondary)
@@ -231,7 +237,9 @@ struct FingerprintsView: View {
                     }
                 }
                 Button("Enroll…") { model.request(.enroll(finger)) }
-                    .disabled(!model.reachable || model.sensor.isEmpty)
+                    .disabled(!model.reachable || model.sensor.isEmpty ||
+                              (model.sensorDriver == "validity" &&
+                               model.validityState != "configured"))
                 if !model.fingerprintsMessage.isEmpty {
                     Text(model.fingerprintsMessage).foregroundStyle(.secondary)
                 }

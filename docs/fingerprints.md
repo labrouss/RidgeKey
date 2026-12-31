@@ -9,6 +9,21 @@ Open **RidgeKey** → **Fingerprints**.
 
 {% include screenshot.html name="fingerprints" alt="Fingerprints pane" %}
 
+## Synaptics Validity Pairing
+
+This section appears only for the experimental `validity` driver. The reader must already
+have firmware and a pairing. RidgeKey cannot initialize an unpaired reader.
+
+1. If you see **Pairing identity saved**, continue to enrollment.
+2. Otherwise enter the **System product name** and **System serial number** used when the
+   reader was paired. On a ThinkPad, check **Machine Type Model** and **System-unit serial
+   number** in BIOS Setup. OpenCore may present different values to macOS.
+3. Confirm with the local administrator account's Mac login password and click **Verify and Save**.
+
+RidgeKey saves the two values only after the reader accepts them. If verification fails,
+check the original pairing details. This step does not reset the sensor or import existing
+Windows fingerprints. Keep serial numbers and pairing files out of issue reports.
+
 ## Enroll a finger
 
 1. Under **Add a fingerprint**, pick the **Finger** and click **Enroll…**

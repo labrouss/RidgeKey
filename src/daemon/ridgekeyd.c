@@ -21,6 +21,7 @@
  * Safety: never calls fp_device_clear_storage(). Deletes only prints recorded in the store.
  * The bundled libfprint additionally refuses BMKT_CMD_DEL_FULL_DB (patch 0001).
  */
+#define __STDC_WANT_LIB_EXT1__ 1
 #define G_LOG_DOMAIN "ridgekeyd"
 
 #include <errno.h>
@@ -46,6 +47,7 @@
 #include "power.h"
 #include "secret.h"
 #include "store.h"
+#include "validity-config.h"
 
 #define RK_MAX_RETRIES          3
 #define RK_REOPEN_DELAY_MS      1000   /* after a USB error: wait before reopening the sensor */
@@ -135,13 +137,14 @@ reply_error (Request *r, const char *code, const char *fmt, ...)
 /* Daemon state                                                                                */
 
 typedef enum { OP_ENROLL, OP_VERIFY, OP_IDENTIFY, OP_DELETE, OP_PURGE, OP_UNLOCK, OP_AUTHORIZE, OP_LISTEN,
-               OP_ACTIONS } OpKind;
+               OP_ACTIONS, OP_VALIDITY } OpKind;
 
 static const char *const op_names[] = { "enroll", "verify", "identify", "delete", "purge", "unlock", "authorize", "listen",
-                                        "actions-set" };
+                                        "actions-set", "validity-verify" };
 
 typedef struct {
   OpKind        kind;
+  char         *identity[2];  /* only for a single Validity open */
   Request      *req;
   xpc_object_t  reply;          /* filled in as the operation progresses */
   FpDevice     *dev;            /* borrowed from the context */
@@ -214,8 +217,11 @@ static gboolean handle_request (gpointer data);
 /* sleep / wake / reopen (see the comment at the top) */
 static gboolean   asleep;          /* between WillSleep and HasPoweredOn: do not listen */
 static gboolean   sleep_ack_pending;
+static gboolean   fast_wake_009a;  /* only if the sole reader before sleep was a 009a */
+static gboolean   wake_retry_009a;
 static gboolean   reset_pending;   /* reopen the sensor as soon as no operation runs */
 static gboolean   resetting;       /* inside sensor_reset(): requests wait in `deferred` */
+static guint      sleep_release_id;
 static guint      reset_timer;
 static guint      listen_watchdog;
 static GPtrArray *stale_contexts;  /* kept alive for abandoned listeners */
@@ -267,9 +273,35 @@ op_free (Op *op)
   g_clear_pointer (&op->new_rules, g_ptr_array_unref);
   if (op->tap_timer)
     g_source_remove (op->tap_timer);
+  g_free (op->identity[0]);
+  if (op->identity[1])
+    {
+      memset_s (op->identity[1], strlen (op->identity[1]), 0, strlen (op->identity[1]));
+      g_free (op->identity[1]);
+    }
   g_free (op->username);
   request_free (op->req);
   g_free (op);
+}
+
+/* A live FpContext probes returning USB devices even while the daemon is asleep.
+ * Drop only the idle, single-009a context. Wake creates a fresh one. */
+static void
+release_sleep_context (void)
+{
+  if (asleep && fast_wake_009a && !current && !resetting)
+    g_clear_object (&ctx);
+}
+
+/* The close callback still owns a reference to the USB device. Allow it
+ * to unwind before disposing the context and acknowledging sleep. */
+static gboolean
+finish_sleep_release (gpointer unused)
+{
+  sleep_release_id = 0;
+  release_sleep_context ();
+  rk_power_sleep_ready ();
+  return G_SOURCE_REMOVE;
 }
 
 static void
@@ -318,7 +350,10 @@ op_complete (Op *op)
   if (sleep_ack_pending)
     {
       sleep_ack_pending = FALSE;
-      rk_power_sleep_ready ();
+      if (asleep && fast_wake_009a && !quitting)
+        sleep_release_id = g_idle_add (finish_sleep_release, NULL);
+      else
+        rk_power_sleep_ready ();
     }
   if (quitting)
     {
@@ -383,7 +418,7 @@ usb_gone (const GError *e)
 static gboolean
 op_may_reopen (Op *op, const GError *e)
 {
-  if (op->reopened || op->kind == OP_LISTEN || !usb_gone (e) ||
+  if (op->kind == OP_VALIDITY || op->reopened || op->kind == OP_LISTEN || !usb_gone (e) ||
       (op->cancel && g_cancellable_is_cancelled (op->cancel)))
     return FALSE;
   if (!op->opened || op->confirm)
@@ -952,7 +987,26 @@ on_opened (GObject *src, GAsyncResult *res, gpointer data)
   Op *op = data;
   GError *err = NULL;
 
-  if (!fp_device_open_finish (FP_DEVICE (src), res, &err))
+  gboolean opened = fp_device_open_finish (FP_DEVICE (src), res, &err);
+  if (op->kind == OP_VALIDITY)
+    {
+      /* Only the patched driver consumes the candidate. Never save on an
+       * unsupported library, cancellation, failed open or session switch. */
+      gboolean unused = g_object_steal_data (src, "ridgekey-validity-candidate") != NULL;
+      ConsoleState cs = console_get_state ();
+      op->opened = opened;
+      if (opened && !unused && !g_cancellable_is_cancelled (op->cancel) &&
+          !cs.locked && cs.uid == op->uid)
+        {
+          if (!validity_config_save (op->identity[0], op->identity[1], &err))
+            op->err_code = RK_ERR_STORAGE;
+        }
+      else if (!err)
+        err = g_error_new_literal (G_IO_ERROR, G_IO_ERROR_FAILED, "Identity not verified. Nothing saved.");
+      op_finish (op, err);
+      return;
+    }
+  if (!opened)
     {
       op_finish (op, err);
       return;
@@ -976,6 +1030,7 @@ op_after_open (Op *op)
 
   switch (op->kind)
     {
+    case OP_VALIDITY: g_assert_not_reached (); /* handled by on_opened */
     case OP_ENROLL:   op_run_enroll (op); break;
     case OP_VERIFY:
     case OP_IDENTIFY:
@@ -1005,7 +1060,7 @@ op_after_open (Op *op)
 static FpDevice *
 pick_device (void)
 {
-  GPtrArray *devs = fp_context_get_devices (ctx);   /* transfer none */
+  GPtrArray *devs = ctx ? fp_context_get_devices (ctx) : NULL;   /* transfer none */
 
   return (devs && devs->len > 0) ? g_ptr_array_index (devs, 0) : NULL;
 }
@@ -1190,6 +1245,43 @@ parse_rules (Request *r, GPtrArray **out)
   return TRUE;
 }
 
+static gboolean
+prepare_validity (Request *r, Op *op, FpDevice *dev)
+{
+  ConsoleState cs = console_get_state ();
+  const char *id = xpc_dictionary_get_string (r->msg, RK_KEY_DEVICE_ID);
+
+  if (g_strcmp0 (fp_device_get_driver (dev), "validity") || !id ||
+      g_strcmp0 (id, fp_device_get_device_id (dev)))
+    {
+      reply_error (r, RK_ERR_NO_DEVICE, "The selected Validity reader is no longer available.");
+      return FALSE;
+    }
+  if (!require_trusted (r, "validity-verify"))
+    return FALSE;
+  if (cs.locked || cs.uid != r->caller || op->uid != r->caller || !user_is_admin (op->uid))
+    {
+      reply_error (r, RK_ERR_PERMISSION, "Sign in with a local administrator account.");
+      return FALSE;
+    }
+  if (!g_str_equal (validity_config_state (), "missing"))
+    {
+      reply_error (r, RK_ERR_STORAGE, "An identity already exists. Nothing was overwritten.");
+      return FALSE;
+    }
+  const char *fields[] = { RK_KEY_PRODUCT_NAME, RK_KEY_PRODUCT_SERIAL };
+  for (guint i = 0; i < G_N_ELEMENTS (fields); i++)
+    {
+      const char *value = xpc_dictionary_get_string (r->msg, fields[i]);
+      if (!validity_field_valid (value) || !*g_strstrip ((op->identity[i] = g_strdup (value))))
+        {
+          reply_error (r, RK_ERR_BAD_REQUEST, "Enter both original values, up to 255 bytes each.");
+          return FALSE;
+        }
+    }
+  return check_password (r, op->uid, op->username, xpc_dictionary_get_string (r->msg, RK_KEY_PASSWORD));
+}
+
 /* Returns the started operation (now `current`), or NULL after replying with an error. */
 static Op *
 start_op (Request *r, OpKind kind)
@@ -1285,6 +1377,7 @@ start_op (Request *r, OpKind kind)
       timeout = RK_TIMEOUT_DELETE;
       break;
 
+    case OP_VALIDITY:                /* only open and close the reader */
     case OP_LISTEN:                  /* never started through start_op */
       break;
 
@@ -1375,6 +1468,15 @@ start_op (Request *r, OpKind kind)
       return NULL;
     }
 
+  if (kind == OP_VALIDITY)
+    {
+      if (!prepare_validity (r, op, dev))
+        {
+          op_free (op);
+          return NULL;
+        }
+      g_object_set_data (G_OBJECT (dev), "ridgekey-validity-candidate", op->identity);
+    }
   g_message ("uid %u: %s for %s", (unsigned) r->caller, op_names[kind], op->username);
   op->dev = dev;
   op->reply = reply_new (r);
@@ -1522,6 +1624,18 @@ reset_try (gpointer unused)
       return G_SOURCE_REMOVE;
     }
   sensor_reset ("after wake");
+  if (fast_wake_009a && !asleep && !pick_device ())
+    {
+      /* Keep waiting requests queued if USB was not ready on the first probe. */
+      fast_wake_009a = FALSE;
+      wake_retry_009a = TRUE;
+      reset_pending = TRUE;
+      g_message ("wake: 009a not ready, retrying in %d ms", RK_WAKE_SETTLE_MS);
+      reset_timer = g_timeout_add (RK_WAKE_SETTLE_MS, reset_try, NULL);
+      return G_SOURCE_REMOVE;
+    }
+  fast_wake_009a = FALSE;
+  wake_retry_009a = FALSE;
   resume_after_reset ();
   return G_SOURCE_REMOVE;
 }
@@ -1529,13 +1643,27 @@ reset_try (gpointer unused)
 static void
 on_will_sleep (gpointer unused)
 {
+  GPtrArray *devices = resetting || !ctx ? NULL : fp_context_get_devices (ctx);
+  FpDevice *only = devices && devices->len == 1 ? g_ptr_array_index (devices, 0) : NULL;
+
   asleep = TRUE;
+  wake_retry_009a = FALSE;
+  fast_wake_009a = only && g_str_equal (fp_device_get_driver (only), "validity") &&
+                   g_object_get_data (G_OBJECT (only), "ridgekey-06cb-009a");
   if (listen_timer)
     {
       g_source_remove (listen_timer);
       listen_timer = 0;
     }
-  if (op_is_background (current))
+  if (fast_wake_009a && current && current->dev == only &&
+      (current->kind == OP_VERIFY || current->kind == OP_IDENTIFY))
+    {
+      /* Let the driver stop capture before USB disappears. Never replay a match. */
+      g_message ("sleep: cancelling 009a %s before suspend", op_names[current->kind]);
+      sleep_ack_pending = TRUE;
+      g_cancellable_cancel (current->cancel);
+    }
+  else if (op_is_background (current))
     {
       g_message ("sleep: releasing the sensor (%s)", op_names[current->kind]);
       if (current->kind == OP_UNLOCK)
@@ -1547,6 +1675,7 @@ on_will_sleep (gpointer unused)
     {
       if (current)
         g_message ("sleep: %s is running; it ends by itself", op_names[current->kind]);
+      release_sleep_context ();
       rk_power_sleep_ready ();
     }
 }
@@ -1554,12 +1683,17 @@ on_will_sleep (gpointer unused)
 static void
 on_did_wake (gpointer unused)
 {
+  guint delay_ms = fast_wake_009a && !current ? 0 : RK_WAKE_SETTLE_MS;
+
+  /* The sleep acknowledgement has a bounded wait. Never release a new
+   * wake context or acknowledge a later sleep from a stale callback. */
+  g_clear_handle_id (&sleep_release_id, g_source_remove);
   asleep = FALSE;
   reset_pending = TRUE;
-  g_message ("wake: reopening the sensor in %d ms", RK_WAKE_SETTLE_MS);
+  g_message ("wake: reopening the sensor in %u ms", delay_ms);
   if (reset_timer)
     g_source_remove (reset_timer);
-  reset_timer = g_timeout_add (RK_WAKE_SETTLE_MS, reset_try, NULL);
+  reset_timer = g_timeout_add (delay_ms, reset_try, NULL);
 }
 
 static gboolean
@@ -1573,7 +1707,7 @@ listen_try (gpointer data)
   g_autoptr(GPtrArray) gallery = NULL;
 
   listen_timer = 0;
-  if (current || quitting || asleep || resetting || !g_queue_is_empty (&deferred))
+  if (current || quitting || asleep || wake_retry_009a || resetting || !g_queue_is_empty (&deferred))
     return G_SOURCE_REMOVE;
   if (reset_pending)
     {
@@ -1762,6 +1896,8 @@ do_status (Request *r)
   if (dev)
     {
       xpc_dictionary_set_string (reply, RK_KEY_DRIVER, fp_device_get_driver (dev));
+      if (g_strcmp0 (fp_device_get_driver (dev), "validity") == 0)
+        xpc_dictionary_set_string (reply, RK_KEY_VALIDITY_STATE, validity_config_state ());
       xpc_dictionary_set_string (reply, RK_KEY_DEVICE_ID, fp_device_get_device_id (dev));
       xpc_dictionary_set_int64 (reply, RK_KEY_STAGES, fp_device_get_nr_enroll_stages (dev));
     }
@@ -2131,7 +2267,8 @@ handle_request (gpointer data)
   Request *r = data;
   const char *op = xpc_dictionary_get_string (r->msg, RK_KEY_OP);
   gboolean sensor = op &&
-      (strcmp (op, RK_OP_ENROLL) == 0 || strcmp (op, RK_OP_VERIFY) == 0 ||
+      (strcmp (op, RK_OP_VALIDITY_VERIFY) == 0 ||
+       strcmp (op, RK_OP_ENROLL) == 0 || strcmp (op, RK_OP_VERIFY) == 0 ||
        strcmp (op, RK_OP_IDENTIFY) == 0 || strcmp (op, RK_OP_DELETE) == 0 ||
        strcmp (op, RK_OP_PURGE) == 0 || strcmp (op, RK_OP_UNLOCK) == 0 ||
        strcmp (op, RK_OP_AUTHORIZE) == 0 || strcmp (op, RK_OP_ACTIONS_SET) == 0);
@@ -2143,7 +2280,7 @@ handle_request (gpointer data)
       return G_SOURCE_REMOVE;
     }
   /* Asleep (S0ix keeps the daemon running while the sensor is off USB): wait for wake. */
-  if (sensor && asleep)
+  if (sensor && (asleep || wake_retry_009a))
     {
       g_message ("%s waits until wake", op);
       g_queue_push_tail (&deferred, r);
@@ -2187,6 +2324,8 @@ handle_request (gpointer data)
     do_actions_get (r);
   else if (strcmp (op, RK_OP_ACTIONS_SET) == 0)
     return (start_op (r, OP_ACTIONS), G_SOURCE_REMOVE);
+  else if (strcmp (op, RK_OP_VALIDITY_VERIFY) == 0)
+    return (start_op (r, OP_VALIDITY), G_SOURCE_REMOVE);
   else if (strcmp (op, RK_OP_ENROLL) == 0)
     return (start_op (r, OP_ENROLL), G_SOURCE_REMOVE);
   else if (strcmp (op, RK_OP_VERIFY) == 0)
@@ -2422,7 +2561,7 @@ main (int argc, char **argv)
   xpc_connection_cancel (listener);
   g_main_loop_unref (loop);
   g_clear_pointer (&stale_contexts, g_ptr_array_unref);
-  g_object_unref (ctx);
+  g_clear_object (&ctx);
   g_message ("ridgekeyd stopped");
   return 0;
 }

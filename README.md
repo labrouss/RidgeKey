@@ -67,6 +67,7 @@ uninstall and details: [Install guide](https://labrouss.github.io/RidgeKey/insta
 | Driver | Vendor (USB id) | Status |
 |---|---|---|
 | `synaptics` | Synaptics (06cb) | ✅ tested: **06cb:00f0** (HP EliteBook 840 G8, macOS Tahoe) · ✅ **06cb:00bd** (reported by a user) |
+| `validity` | Synaptics / Validity (06cb, 138a) | Experimental. **06cb:009a** tested on ThinkPad X1 Carbon Gen 6. Requires [an existing pairing](docs/fingerprints.md#synaptics-validity-pairing). |
 | `goodixmoc` | Goodix (27c6) | untested - reports welcome |
 | `elanmoc` | Elan (04f3) | untested |
 | `fpcmoc` | FPC (10a5) | untested |

@@ -1,0 +1,104 @@
+04f3:0c7d | Elan MOC Sensors
+04f3:0c7e | Elan MOC Sensors
+04f3:0c82 | Elan MOC Sensors
+04f3:0c88 | Elan MOC Sensors
+04f3:0c8c | Elan MOC Sensors
+04f3:0c8d | Elan MOC Sensors
+04f3:0c98 | Elan MOC Sensors
+04f3:0c99 | Elan MOC Sensors
+04f3:0c9d | Elan MOC Sensors
+04f3:0c9f | Elan MOC Sensors
+04f3:0ca3 | Elan MOC Sensors
+04f3:0ca7 | Elan MOC Sensors
+04f3:0ca8 | Elan MOC Sensors
+04f3:0cb0 | Elan MOC Sensors
+06cb:00bd | Synaptics Sensors
+06cb:00c2 | Synaptics Sensors
+06cb:00c4 | Synaptics Sensors
+06cb:00c6 | Synaptics Sensors
+06cb:00df | Synaptics Sensors
+06cb:00e9 | Synaptics Sensors
+06cb:00f0 | Synaptics Sensors
+06cb:00f9 | Synaptics Sensors
+06cb:00fc | Synaptics Sensors
+06cb:0100 | Synaptics Sensors
+06cb:0103 | Synaptics Sensors
+06cb:0104 | Synaptics Sensors
+06cb:0106 | Synaptics Sensors
+06cb:0107 | Synaptics Sensors
+06cb:0108 | Synaptics Sensors
+06cb:0109 | Synaptics Sensors
+06cb:010a | Synaptics Sensors
+06cb:0123 | Synaptics Sensors
+06cb:0124 | Synaptics Sensors
+06cb:0126 | Synaptics Sensors
+06cb:0129 | Synaptics Sensors
+06cb:015f | Synaptics Sensors
+06cb:0168 | Synaptics Sensors
+06cb:0169 | Synaptics Sensors
+06cb:016c | Synaptics Sensors
+06cb:0173 | Synaptics Sensors
+06cb:0174 | Synaptics Sensors
+06cb:019d | Synaptics Sensors
+06cb:019f | Synaptics Sensors
+06cb:01a0 | Synaptics Sensors
+0bda:5813 | Realtek MOC Fingerprint Sensor
+0bda:5816 | Realtek MOC Fingerprint Sensor
+10a5:9524 | FPC MOC Fingerprint Sensor
+10a5:9544 | FPC MOC Fingerprint Sensor
+10a5:a305 | FPC MOC Fingerprint Sensor
+10a5:a306 | FPC MOC Fingerprint Sensor
+10a5:c844 | FPC MOC Fingerprint Sensor
+10a5:d205 | FPC MOC Fingerprint Sensor
+10a5:d805 | FPC MOC Fingerprint Sensor
+10a5:da04 | FPC MOC Fingerprint Sensor
+10a5:ffe0 | FPC MOC Fingerprint Sensor
+1c7a:0582 | Egis Technology (LighTuning) Match-on-Chip
+1c7a:0583 | Egis Technology (LighTuning) Match-on-Chip
+1c7a:0584 | Egis Technology (LighTuning) Match-on-Chip
+1c7a:0586 | Egis Technology (LighTuning) Match-on-Chip
+1c7a:0587 | Egis Technology (LighTuning) Match-on-Chip
+1c7a:0588 | Egis Technology (LighTuning) Match-on-Chip
+1c7a:05a1 | Egis Technology (LighTuning) Match-on-Chip
+2541:fa03 | Realtek MOC Fingerprint Sensor
+27c6:5840 | Goodix MOC Fingerprint Sensor
+27c6:6014 | Goodix MOC Fingerprint Sensor
+27c6:6092 | Goodix MOC Fingerprint Sensor
+27c6:6094 | Goodix MOC Fingerprint Sensor
+27c6:609a | Goodix MOC Fingerprint Sensor
+27c6:609c | Goodix MOC Fingerprint Sensor
+27c6:60a2 | Goodix MOC Fingerprint Sensor
+27c6:60a4 | Goodix MOC Fingerprint Sensor
+27c6:60bc | Goodix MOC Fingerprint Sensor
+27c6:60c2 | Goodix MOC Fingerprint Sensor
+27c6:6304 | Goodix MOC Fingerprint Sensor
+27c6:631c | Goodix MOC Fingerprint Sensor
+27c6:633c | Goodix MOC Fingerprint Sensor
+27c6:634c | Goodix MOC Fingerprint Sensor
+27c6:6384 | Goodix MOC Fingerprint Sensor
+27c6:639c | Goodix MOC Fingerprint Sensor
+27c6:63ac | Goodix MOC Fingerprint Sensor
+27c6:63bc | Goodix MOC Fingerprint Sensor
+27c6:63cc | Goodix MOC Fingerprint Sensor
+27c6:6496 | Goodix MOC Fingerprint Sensor
+27c6:650a | Goodix MOC Fingerprint Sensor
+27c6:650c | Goodix MOC Fingerprint Sensor
+27c6:6512 | Goodix MOC Fingerprint Sensor
+27c6:6582 | Goodix MOC Fingerprint Sensor
+27c6:6584 | Goodix MOC Fingerprint Sensor
+27c6:658c | Goodix MOC Fingerprint Sensor
+27c6:6592 | Goodix MOC Fingerprint Sensor
+27c6:6594 | Goodix MOC Fingerprint Sensor
+27c6:659a | Goodix MOC Fingerprint Sensor
+27c6:659c | Goodix MOC Fingerprint Sensor
+27c6:66a9 | Goodix MOC Fingerprint Sensor
+27c6:689a | Goodix MOC Fingerprint Sensor
+27c6:6a94 | Goodix MOC Fingerprint Sensor
+2808:1579 | Focaltech MOC Sensors
+2808:9e48 | Focaltech MOC Sensors
+2808:a27a | Focaltech MOC Sensors
+2808:a57a | Focaltech MOC Sensors
+2808:a78a | Focaltech MOC Sensors
+2808:a959 | Focaltech MOC Sensors
+2808:a99a | Focaltech MOC Sensors
+2808:d979 | Focaltech MOC Sensors

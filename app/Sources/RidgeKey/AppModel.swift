@@ -9,7 +9,8 @@ final class AppModel: ObservableObject {
     @Published var reachable = false
     @Published var version = ""
     @Published var sensor = ""
-    @Published var sensorID = ""      // vvvv:pppp
+    @Published var sensorID = ""      // opaque libfprint device ID
+    @Published var validityState = ""
     @Published var sensorDriver = ""
     @Published var consoleUser = ""
     @Published var refreshing = false
@@ -152,6 +153,7 @@ final class AppModel: ObservableObject {
         sensor = status.string("device") ?? ""
         sensorID = status.string("device-id") ?? ""
         sensorDriver = status.string("driver") ?? ""
+        validityState = status.string("validity-state") ?? ""
         consoleUser = status.string("console-user") ?? ""
         listening = status.bool("listening")
 

@@ -1,5 +1,5 @@
 # RidgeKey - milestone 1: libfprint on macOS
-# Builds libusb + GLib + gusb + patched libfprint (synaptics only) on an Intel macOS runner and
+# Builds libusb + GLib + gusb + patched libfprint (match-on-chip drivers) on an Intel macOS runner and
 # publishes a relocatable bundle with libfprint's enroll/verify examples for testing on the 840 G8.
 #
 # Push a tag  libfprint-macos-<anything>  to also attach the bundle to a GitHub Release.
@@ -11,18 +11,19 @@ on:
     tags: ['libfprint-macos-*']
     paths:
       - 'ci/build-libfprint-macos.sh'
+      - 'ci/validity-macos.sh'
+      - 'ci/supported-devices-1.1.2.txt'
       - 'patches/libfprint/**'
       - '.github/workflows/libfprint-macos.yml'
   pull_request:
     paths:
       - 'ci/build-libfprint-macos.sh'
+      - 'ci/validity-macos.sh'
+      - 'ci/supported-devices-1.1.2.txt'
       - 'patches/libfprint/**'
       - '.github/workflows/libfprint-macos.yml'
   workflow_dispatch:
     inputs:
-      libfprint_tag:
-        description: libfprint tag (gitlab.freedesktop.org/libfprint/libfprint)
-        default: v1.94.10
       glib_tag:
         description: GLib tag
         default: '2.84.0'
@@ -43,7 +44,6 @@ jobs:
     runs-on: macos-15-intel
     timeout-minutes: 60
     env:
-      LIBFPRINT_TAG: ${{ inputs.libfprint_tag || 'v1.94.10' }}
       GLIB_TAG: ${{ inputs.glib_tag || '2.84.0' }}
       GUSB_TAG: ${{ inputs.gusb_tag || '0.3.10' }}
       FORCE_PKGCONF: '1'

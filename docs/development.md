@@ -36,7 +36,7 @@ Protocol, permissions and every XPC request: [Technical reference](ridgekeyd.md)
 | | |
 |---|---|
 | Script | `ci/build-libfprint-macos.sh` - the same in CI and locally; Xcode command-line tools only, no Homebrew |
-| Stack | libusb 1.0.30 → GLib 2.84 → gusb 0.3.10 → libfprint 1.94.10 (match-on-chip drivers, patched) → `src/` |
+| Stack | libusb 1.0.30 → GLib 2.84 → gusb 0.3.10 → libfprint MR !626 at `fa2892d9` (match-on-chip drivers, patched) → `src/` |
 | Output | `RidgeKey-<ver>.pkg` and `ridgekey-<ver>-macos-x86_64.tar.gz` (relocatable bundle with `install.sh`) |
 | App | `scripts/build-app.sh` (Swift Package in `app/`) |
 
@@ -73,6 +73,12 @@ The app (`app/Sources/RidgeKey/Updater.swift`) and `ridgekey-update` read
 To try the "update available" path with an up-to-date install:
 `defaults write io.github.labrouss.ridgekey.app updates.pretendVersion 0.9.0` (app; `defaults delete`
 to undo) or `RK_PRETEND_VERSION=0.9.0 ridgekey-update`.
+
+The build checks every USB ID and driver name from RidgeKey 1.1.2 against `ci/supported-devices-1.1.2.txt`. It also checks the five Validity IDs and rejects duplicate IDs. These checks cover driver registration. Device operation requires hardware testing.
+
+The macOS build runs `bash tests/validity/run.sh` with the build's GLib prefix.
+It checks input limits, private file permissions and refusal to replace existing or
+incomplete configuration in a temporary directory. No reader is required.
 
 ## Design notes
 

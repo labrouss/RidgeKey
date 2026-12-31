@@ -1,0 +1,32 @@
+--- a/libfprint/drivers/egismoc/egis_etu905.c
++++ b/libfprint/drivers/egismoc/egis_etu905.c
+@@ -1869,7 +1869,7 @@
+   dev_class->identify = egis_etu905_identify;
+   dev_class->enroll = egis_etu905_enroll;
+   dev_class->delete = egis_etu905_delete;
+-  dev_class->clear_storage = egis_etu905_clear_storage;
++  /* RidgeKey never exposes whole-store deletion. */
+   dev_class->list = egis_etu905_list;
+
+   fpi_device_class_auto_initialize_features (dev_class);
+--- a/libfprint/drivers/focaltech_moc/focaltech_moc.c
++++ b/libfprint/drivers/focaltech_moc/focaltech_moc.c
+@@ -144,6 +144,9 @@
+   uint8_t *bcc = NULL;
+   uint16_t header_len = len + sizeof (*bcc);
+
++  if (cmd == 0xac)
++    g_error ("RidgeKey: refusing to send the focaltech_moc delete-all command");
++
+   cmd_buf = g_new0 (uint8_t, sizeof (FpCmd) + header_len);
+
+   fp_cmd = (FpCmd *) cmd_buf;
+@@ -2015,7 +2018,7 @@
+   dev_class->enroll = focaltech_moc_enroll;
+   dev_class->identify = focaltech_moc_identify;
+   dev_class->delete = focaltech_moc_delete_print;
+-  dev_class->clear_storage = focaltech_moc_clear_storage;
++  /* RidgeKey never exposes whole-store deletion. */
+   dev_class->list = focaltech_moc_list;
+
+   fpi_device_class_auto_initialize_features (dev_class);

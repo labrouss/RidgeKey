@@ -1,0 +1,726 @@
+--- a/libfprint/drivers/validity/validity.c
++++ b/libfprint/drivers/validity/validity.c
+@@ -135,7 +135,27 @@
+     }
+
+   if (!g_usb_device_claim_interface (usb_dev, 0, 0, &error))
+-    goto err_close;
++    {
++#ifdef __APPLE__
++      if (self->dev_type != VALIDITY_DEV_9A ||
++          !g_error_matches (error, G_USB_DEVICE_ERROR, G_USB_DEVICE_ERROR_NO_DEVICE))
++        goto err_close;
++      fp_dbg ("Retrying USB claim after re-enumeration");
++      g_clear_error (&error);
++      if (!g_usb_device_close (usb_dev, &error))
++        goto err_close;
++      g_usleep (100000);
++      if (!g_usb_device_open (usb_dev, &error))
++        {
++          fpi_device_probe_complete (device, NULL, NULL, validity_map_removed_error (error));
++          return;
++        }
++      if (!g_usb_device_claim_interface (usb_dev, 0, 0, &error))
++        goto err_close;
++#else
++      goto err_close;
++#endif
++    }
+
+   /* Send GET_VERSION (cmd 0x01) */
+   transfer = fpi_usb_transfer_new (device);
+@@ -200,6 +220,11 @@
+   g_usb_device_release_interface (usb_dev, 0, 0, NULL);
+   g_usb_device_close (usb_dev, NULL);
+
++#ifdef __APPLE__
++  /* Let RidgeKey opt in without relying on private libfprint USB properties. */
++  if (self->dev_type == VALIDITY_DEV_9A)
++    g_object_set_data (G_OBJECT (device), "ridgekey-06cb-009a", GINT_TO_POINTER (1));
++#endif
+   fpi_device_probe_complete (device, serial, NULL, NULL);
+   return;
+
+@@ -329,43 +354,6 @@
+   fpi_ssm_next_state (self->open_ssm);
+ }
+
+-/* Callback for fwext upload child SSM */
+-static void
+-fwext_upload_ssm_done (FpiSsm   *ssm,
+-                       FpDevice *dev,
+-                       GError   *error)
+-{
+-  FpiDeviceValidity *self = FPI_DEVICE_VALIDITY (dev);
+-
+-  if (error)
+-    {
+-      fp_warn ("Firmware extension upload failed: %s", error->message);
+-      /* Non-fatal: skip only the fwext step and continue with sensor
+-       * identification and calibration -- jumping all the way to OPEN_DONE
+-       * would skip OPEN_SENSOR_IDENTIFY, leaving self->sensor.type_info unset
+-       * and asserting later in validity_capture_build_cmd_02(). TLS is
+-       * already up here: OPEN_TLS_HANDSHAKE runs before this state, the
+-       * upload only starts with a session, and its first two commands (the
+-       * HW register write/read) go over TLS before it looks for the file.
+-       * This path is unconditional for devices whose .xpfwext is not
+-       * distributed (e.g. 06cb:009a reports no fwext loaded on every open),
+-       * and enroll and verify were reported working there, over the session
+-       * set up by OPEN_TLS_HANDSHAKE. */
+-      g_clear_error (&error);
+-      fpi_ssm_jump_to_state (self->open_ssm, OPEN_SENSOR_IDENTIFY);
+-      return;
+-    }
+-
+-  /* After successful upload and reboot, the device will re-enumerate
+-   * on USB. We cannot continue the open sequence — report an error
+-   * that tells fprintd to retry. */
+-  fp_info ("Firmware extension uploaded successfully — device rebooting");
+-  fpi_ssm_mark_failed (self->open_ssm,
+-                       fpi_device_error_new_msg (FP_DEVICE_ERROR_REMOVED,
+-                                                 "Device rebooting after firmware upload"));
+-}
+-
+-/* Callback for pairing child SSM */
+ static void
+ pair_ssm_done (FpiSsm   *ssm,
+                FpDevice *dev,
+@@ -747,45 +735,6 @@
+ }
+
+ static void
+-open_upload_fwext (FpiSsm            *ssm,
+-                   FpiDeviceValidity *self)
+-{
+-  FpDevice *dev = FP_DEVICE (self);
+-
+-
+-  /* If fwext is already loaded, skip upload */
+-  if (self->fwext_loaded)
+-    {
+-      fpi_ssm_next_state (ssm);
+-      return;
+-    }
+-
+-  /* In emulation mode, skip upload — no real device */
+-  if (g_strcmp0 (g_getenv ("FP_DEVICE_EMULATION"), "1") == 0)
+-    {
+-      fp_dbg ("Emulation mode — skipping fwext upload");
+-      fpi_ssm_next_state (ssm);
+-      return;
+-    }
+-
+-  /* Fwext upload requires a TLS session (flash writes need TLS).
+-   * If TLS handshake failed/skipped, we can't upload. */
+-  if (!self->tls.secure_rx)
+-    {
+-      fp_warn ("No TLS session — cannot upload firmware extension "
+-               "(device may need pairing first)");
+-      fpi_ssm_jump_to_state (ssm, OPEN_DONE);
+-      return;
+-    }
+-
+-  fp_info ("Firmware extension not loaded — starting upload via TLS");
+-
+-  self->open_ssm = ssm;
+-  FpiSsm *fwext_ssm = validity_fwext_upload_ssm_new (dev);
+-  fpi_ssm_start (fwext_ssm, fwext_upload_ssm_done);
+-}
+-
+-static void
+ open_pair (FpiSsm            *ssm,
+            FpiDeviceValidity *self)
+ {
+@@ -806,7 +755,8 @@
+    * a sensor that was working moments ago. It must never pair (pairing
+    * erases flash): run the read-only check, and let the pair SSM refuse,
+    * failing the reconnect, if pairing would be needed. */
+-  self->pair_state.check_only = self->in_recovery;
++  /* RidgeKey only accepts existing pairings. Provisioning erases flash. */
++  self->pair_state.check_only = TRUE;
+   self->open_ssm = ssm;
+   FpiSsm *pair_ssm = validity_pair_ssm_new (dev);
+   fpi_ssm_start (pair_ssm, pair_ssm_done);
+@@ -840,7 +790,17 @@
+                      FpiDeviceValidity *self)
+ {
+   /* Derive PSK from hardware identity (DMI) */
+-  validity_tls_derive_psk (&self->tls);
++  /* Single open only. The caller owns both strings until open completes.
++   * This driver is check-only: never provision a reader during verification. */
++  const gchar *const *candidate = g_object_steal_data (G_OBJECT (self), "ridgekey-validity-candidate");
++  if (candidate)
++    validity_tls_derive_psk_from_identity (&self->tls, candidate[0], candidate[1]);
++  else if (!validity_tls_derive_psk (&self->tls))
++    {
++      fpi_ssm_mark_failed (ssm, fpi_device_error_new_msg (FP_DEVICE_ERROR_DATA_NOT_FOUND,
++                          "Missing Validity pairing identity in RidgeKey configuration"));
++      return;
++    }
+
+   /* Flash response format (after 2-byte status already stripped):
+    *   [size:4 LE][unknown:2][flash_data:size]
+@@ -1406,7 +1366,8 @@
+       break;
+
+     case OPEN_UPLOAD_FWEXT:
+-      open_upload_fwext (ssm, self);
++      /* RidgeKey never writes firmware to the sensor. */
++      fpi_ssm_next_state (ssm);
+       break;
+
+     case OPEN_PAIR:
+@@ -1744,7 +1705,7 @@
+   dev_class->identify = validity_identify;
+   dev_class->delete = validity_delete;
+   dev_class->list = validity_list;
+-  dev_class->clear_storage = validity_clear_storage;
++
+
+   fpi_device_class_auto_initialize_features (dev_class);
+ }
+diff --git a/libfprint/drivers/validity/validity.h b/libfprint/drivers/validity/validity.h
+index d0388f9..b3e8996 100644
+--- a/libfprint/drivers/validity/validity.h
++++ b/libfprint/drivers/validity/validity.h
+@@ -348,10 +348,8 @@ struct _FpiDeviceValidity
+   guint16  delete_owner_dbid;      /* the user record that holds the print */
+   gboolean delete_owner_empties;   /* deleting the finger leaves that record empty */
+   gboolean delete_finger_deleted;  /* del_record of the finger succeeded */
+-  guint16  delete_total_fingers;   /* fingers tallied while scanning all users */
+   gboolean delete_found;           /* the print to delete was located */
+   gboolean delete_scan_ok;         /* every get_user during the scan succeeded */
+-  gboolean delete_reclaim;         /* this delete empties the chip -> erase to reclaim */
+
+   /* Command SSM: manages the send-cmd/recv-response cycle */
+   FpiSsm *cmd_ssm;
+@@ -457,7 +455,6 @@ void validity_verify (FpDevice *device);
+ void validity_identify (FpDevice *device);
+ void validity_list (FpDevice *device);
+ void validity_delete (FpDevice *device);
+-void validity_clear_storage (FpDevice *device);
+
+ /* Print identity helpers (validity_verify.c) -- exposed for unit testing */
+ GBytes *validity_print_get_identity (FpPrint *print,
+diff --git a/libfprint/drivers/validity/validity_data.c b/libfprint/drivers/validity/validity_data.c
+index f90fb26..e89b928 100644
+--- a/libfprint/drivers/validity/validity_data.c
++++ b/libfprint/drivers/validity/validity_data.c
+@@ -26,6 +26,7 @@
+
+ #include <glib/gstdio.h>
+ #include <string.h>
++#include <dlfcn.h>
+
+ /*
+  * Data-source isolation: the per-device blobs and shared keys are loaded from
+@@ -39,11 +40,26 @@
+
+ /* Search paths for data files */
+ const gchar *validity_data_search_paths[] = {
+-  "/usr/share/libfprint/validity",
+-  "/usr/local/share/libfprint/validity",
+-  NULL,
++  NULL, NULL, NULL,
+ };
+
++static void
++set_bundle_data_path (void)
++{
++  static gsize initialized;
++  if (g_once_init_enter (&initialized))
++    {
++      Dl_info library;
++      if (!validity_data_search_paths[0] &&
++          dladdr (validity_data_search_paths, &library) && library.dli_fname)
++        {
++          g_autofree gchar *dir = g_path_get_dirname (library.dli_fname);
++          validity_data_search_paths[0] = g_build_filename (dir, "validity", NULL);
++        }
++      g_once_init_leave (&initialized, 1);
++    }
++}
++
+ /* HMAC-SHA256 key for integrity verification.
+  * This is NOT secret — it is also compiled into the data package generator.
+  * Purpose: detect file corruption and casual tampering, not authentication.
+@@ -195,6 +211,7 @@ validity_data_load_device (ValidityDataStore *store,
+   g_autofree gchar *found_dir = NULL;
+
+   g_return_val_if_fail (store != NULL, FALSE);
++  set_bundle_data_path ();
+
+   for (const gchar **base = validity_data_search_paths; *base != NULL; base++)
+     {
+@@ -256,6 +273,7 @@ validity_data_load_common (ValidityDataStore *store,
+ {
+   g_return_val_if_fail (store != NULL, FALSE);
+
++  set_bundle_data_path ();
+   for (gsize i = 0; i < G_N_ELEMENTS (common_file_map); i++)
+     {
+       ValidityDataTag tag = common_file_map[i].tag;
+diff --git a/libfprint/drivers/validity/validity_tls.c b/libfprint/drivers/validity/validity_tls.c
+index 1f0c73e..eb54ff2 100644
+--- a/libfprint/drivers/validity/validity_tls.c
++++ b/libfprint/drivers/validity/validity_tls.c
+@@ -206,7 +206,7 @@ validity_tls_derive_psk_from_identity (ValidityTlsState *tls,
+   OPENSSL_cleanse (seed, seed_len);
+ }
+
+-void
++gboolean
+ validity_tls_derive_psk_from_files (ValidityTlsState *tls,
+                                     const gchar      *name_path,
+                                     const gchar      *serial_path)
+@@ -215,41 +215,30 @@ validity_tls_derive_psk_from_files (ValidityTlsState *tls,
+   g_autofree gchar *product_serial = NULL;
+   gsize serial_size = 0;
+
+-  g_autoptr(GError) error = NULL;
+-
+-  /* python-validity reads both files in one try block and falls back
+-   * for both if either read fails; do the same so that both derive the
+-   * same key on the same machine. */
+-  if (!g_file_get_contents (name_path, &product_name, NULL, &error) ||
+-      !g_file_get_contents (serial_path, &product_serial, &serial_size,
+-                            &error))
+-    {
+-      fp_warn ("Cannot read the DMI product name and serial (%s); using "
+-               "python-validity's fallback identity \"VirtualBox\"/\"0\". "
+-               "A sensor paired under this machine's real identity cannot "
+-               "set up its TLS session.", error->message);
+-      validity_tls_derive_psk_from_identity (tls, "VirtualBox", "0");
+-      return;
+-    }
++  if (!g_file_get_contents (name_path, &product_name, NULL, NULL) ||
++      !g_file_get_contents (serial_path, &product_serial, &serial_size, NULL))
++    return FALSE;
+
+   g_strstrip (product_name);
+   g_strstrip (product_serial);
+
+-  validity_tls_derive_psk_from_identity (tls, product_name, product_serial);
+-
+-  /* Never log the serial itself, only whether there is one. */
+-  fp_info ("PSK derived from DMI: product=\"%s\", serial %s",
+-           product_name, *product_serial ? "present" : "empty");
+-
++  gboolean valid = *product_name && *product_serial;
++  if (valid)
++    validity_tls_derive_psk_from_identity (tls, product_name, product_serial);
+   OPENSSL_cleanse (product_serial, serial_size);
++  return valid;
+ }
+
+-void
++#ifndef RIDGEKEY_PAIRING_DIR
++#define RIDGEKEY_PAIRING_DIR "/Library/Application Support/RidgeKey/validity"
++#endif
++
++gboolean
+ validity_tls_derive_psk (ValidityTlsState *tls)
+ {
+-  validity_tls_derive_psk_from_files (tls,
+-                                      "/sys/class/dmi/id/product_name",
+-                                      "/sys/class/dmi/id/product_serial");
++  return validity_tls_derive_psk_from_files (tls,
++                                            RIDGEKEY_PAIRING_DIR "/product_name",
++                                            RIDGEKEY_PAIRING_DIR "/product_serial");
+ }
+
+ /* ================================================================
+diff --git a/libfprint/drivers/validity/validity_tls.h b/libfprint/drivers/validity/validity_tls.h
+index 5de5e15..e5e0cc4 100644
+--- a/libfprint/drivers/validity/validity_tls.h
++++ b/libfprint/drivers/validity/validity_tls.h
+@@ -160,10 +160,10 @@ typedef enum {
+ void     validity_tls_init (ValidityTlsState *tls);
+ void     validity_tls_free (ValidityTlsState *tls);
+
+-void     validity_tls_derive_psk (ValidityTlsState *tls);
++gboolean validity_tls_derive_psk (ValidityTlsState *tls);
+
+ /* The steps of validity_tls_derive_psk() -- exported for testing */
+-void     validity_tls_derive_psk_from_files (ValidityTlsState *tls,
++gboolean validity_tls_derive_psk_from_files (ValidityTlsState *tls,
+                                              const gchar      *name_path,
+                                              const gchar      *serial_path);
+ void     validity_tls_derive_psk_from_identity (ValidityTlsState *tls,
+diff --git a/libfprint/drivers/validity/validity_verify.c b/libfprint/drivers/validity/validity_verify.c
+index f013258..2ada448 100644
+--- a/libfprint/drivers/validity/validity_verify.c
++++ b/libfprint/drivers/validity/validity_verify.c
+@@ -66,6 +66,19 @@ verify_interrupt_cb (FpiUsbTransfer *transfer,
+
+   if (error)
+     {
++#ifdef __APPLE__
++      /* Cancelling the host interrupt leaves the 009a capture armed.
++       * Stop it before closing or the next calibration returns 0x0450. */
++      if (self->dev_type == VALIDITY_DEV_9A &&
++          g_error_matches (error, G_IO_ERROR, G_IO_ERROR_CANCELLED) &&
++          (fpi_ssm_get_cur_state (ssm) == VERIFY_WAIT_FINGER ||
++           fpi_ssm_get_cur_state (ssm) == VERIFY_WAIT_SCAN_COMPLETE))
++        {
++          fpi_ssm_set_data (ssm, error, (GDestroyNotify) g_error_free);
++          fpi_ssm_jump_to_state (ssm, VERIFY_CAPTURE_STOP);
++          return;
++        }
++#endif
+       /* A cancelled wait is reported as the cancellation it is, not as a
+        * removed device. */
+       fpi_ssm_mark_failed (ssm, error);
+@@ -847,6 +860,15 @@ verify_run_state (FpiSsm   *ssm,
+       break;
+
+     case VERIFY_CAPTURE_STOP_RECV:
++#ifdef __APPLE__
++      if (fpi_ssm_get_data (ssm))
++        {
++          if (self->cmd_response_status != VCSFW_STATUS_OK)
++            fp_warn ("Capture stop on cancel: status=0x%04x", self->cmd_response_status);
++          fpi_ssm_jump_to_state (ssm, VERIFY_LED_OFF);
++          break;
++        }
++#endif
+       /* Cleanup status doesn't matter. If the last capture was empty (no
+        * finger), loop back to re-arm; a short delay avoids busy-looping the
+        * sensor while waiting for the user to place a finger. */
+@@ -921,6 +943,13 @@ verify_run_state (FpiSsm   *ssm,
+       break;
+
+     case VERIFY_LED_OFF_RECV:
++#ifdef __APPLE__
++      if (fpi_ssm_get_data (ssm))
++        {
++          fpi_ssm_mark_failed (ssm, g_error_copy (fpi_ssm_get_data (ssm)));
++          break;
++        }
++#endif
+       fpi_ssm_next_state (ssm);
+       break;
+
+@@ -1133,15 +1162,6 @@ emulation_delete (FpDevice *device)
+   fpi_device_delete_complete (device, NULL);
+ }
+
+-static void
+-emulation_clear_storage (FpDevice *device)
+-{
+-  FpiDeviceValidity *self = FPI_DEVICE_VALIDITY (device);
+-
+-  g_ptr_array_set_size (self->emulation_prints, 0);
+-  fpi_device_clear_storage_complete (device, NULL);
+-}
+-
+ void
+ validity_verify (FpDevice *device)
+ {
+@@ -1576,13 +1596,6 @@ delete_lookup_user (FpiSsm            *ssm,
+           return;
+         }
+
+-      /* If the print being deleted is the only finger left on the chip,
+-       * deleting it empties the DB. Flag it so delete_ssm_done erases the
+-       * partition and reclaims the flash (del_record alone never compacts).
+-       * Skip the reclaim if any get_user failed -- an undercount could erase a
+-       * finger we simply could not read. */
+-      self->delete_reclaim = (self->delete_scan_ok &&
+-                              self->delete_total_fingers == 1);
+       fpi_ssm_jump_to_state (ssm, DELETE_WRITE_ENABLE);
+       return;
+     }
+@@ -1600,9 +1613,6 @@ static void
+ delete_lookup_user_recv (FpiSsm            *ssm,
+                          FpiDeviceValidity *self)
+ {
+-  /* Tally this user's fingers and, until located, look for the print to delete.
+-   * We keep scanning every user (rather than stopping at the match) so that
+-   * delete_total_fingers reflects the whole chip. */
+   if (self->cmd_response_status == VCSFW_STATUS_OK &&
+       self->cmd_response_data)
+     {
+@@ -1611,8 +1621,6 @@ delete_lookup_user_recv (FpiSsm            *ssm,
+                                   self->cmd_response_len,
+                                   &user))
+         {
+-          self->delete_total_fingers += user.finger_count;
+-
+           if (!self->delete_found)
+             {
+               FpPrint *print = NULL;
+@@ -1719,11 +1727,7 @@ delete_cleanups_recv (FpiSsm            *ssm,
+     fp_warn ("call_cleanups failed: status=0x%04x",
+              self->cmd_response_status);
+
+-  /* del_record of a finger leaves its user record behind. Remove that too
+-   * if the print was its only finger -- except when this delete empties the
+-   * chip, where the partition erase in delete_ssm_done removes it anyway and
+-   * the path to that erase stays as it was. */
+-  if (self->delete_owner_empties && !self->delete_reclaim)
++  if (self->delete_owner_empties)
+     fpi_ssm_next_state (ssm);
+   else
+     fpi_ssm_jump_to_state (ssm, DELETE_DONE);
+@@ -1896,29 +1900,6 @@ delete_run_state (FpiSsm   *ssm,
+     }
+ }
+
+-static void clear_run_state (FpiSsm   *ssm,
+-                             FpDevice *dev);
+-
+-static void
+-delete_reclaim_done (FpiSsm   *ssm,
+-                     FpDevice *dev,
+-                     GError   *error)
+-{
+-  /* The delete itself already succeeded; the erase is a best-effort reclaim,
+-   * so a failure here must not fail the delete action. */
+-  if (error)
+-    {
+-      fp_warn ("Post-delete reclaim erase failed: %s", error->message);
+-      g_error_free (error);
+-    }
+-  else
+-    {
+-      fp_info ("Reclaimed DB partition flash after deleting the last print");
+-    }
+-
+-  fpi_device_delete_complete (dev, NULL);
+-}
+-
+ static void
+ delete_ssm_done (FpiSsm   *ssm,
+                  FpDevice *dev,
+@@ -1928,23 +1909,6 @@ delete_ssm_done (FpiSsm   *ssm,
+
+   validity_user_storage_clear (&self->list_storage);
+
+-  /* Deleting the last enrolled print only removes the record; the on-chip DB
+-   * never compacts, so the flash stays occupied. When we just deleted the last
+-   * print, erase the partition to reclaim it (same erase as clear_storage) so
+-   * the user-facing "remove all prints" flow actually frees space. */
+-  if (!error && self->delete_reclaim)
+-    {
+-      FpiSsm *erase;
+-
+-      self->delete_reclaim = FALSE;
+-      fp_info ("Deleted the last print -- erasing DB partition to reclaim flash");
+-      erase = fpi_ssm_new (dev, clear_run_state, CLEAR_NUM_STATES);
+-      fpi_ssm_start (erase, delete_reclaim_done);
+-      return;
+-    }
+-
+-  self->delete_reclaim = FALSE;
+-
+   /* An error after the finger record was deleted can only come from the
+    * empty-user clean-up: the print itself is gone, so report the delete. */
+   if (error && self->delete_finger_deleted)
+@@ -1971,8 +1935,6 @@ validity_delete (FpDevice *device)
+       return;
+     }
+
+-  self->delete_reclaim = FALSE;
+-  self->delete_total_fingers = 0;
+   self->delete_found = FALSE;
+   self->delete_scan_ok = TRUE;
+   self->delete_owner_dbid = 0;
+@@ -1981,108 +1943,3 @@ validity_delete (FpDevice *device)
+   ssm = fpi_ssm_new (device, delete_run_state, DELETE_NUM_STATES);
+   fpi_ssm_start (ssm, delete_ssm_done);
+ }
+-
+-/* ================================================================
+- * Clear storage — delete all fingerprint records from the sensor DB
+- * python-validity: for user in db.get_user_storage(): db.del_record(user.dbid)
+- * ================================================================ */
+-
+-static void
+-clear_run_state (FpiSsm   *ssm,
+-                 FpDevice *dev)
+-{
+-  FpiDeviceValidity *self = FPI_DEVICE_VALIDITY (dev);
+-
+-  switch (fpi_ssm_get_cur_state (ssm))
+-    {
+-    case CLEAR_DB_WRITE_ENABLE:
+-      {
+-        gsize blob_len;
+-        const guint8 *blob = validity_db_get_write_enable_blob (self, &blob_len);
+-        vcsfw_tls_cmd_send (self, ssm, blob, blob_len, NULL);
+-      }
+-      break;
+-
+-    case CLEAR_DB_WRITE_ENABLE_RECV:
+-      if (self->cmd_response_status != VCSFW_STATUS_OK)
+-        {
+-          fp_warn ("clear_storage: db_write_enable failed: 0x%04x",
+-                   self->cmd_response_status);
+-          fpi_ssm_mark_failed (ssm,
+-                               fpi_device_error_new (FP_DEVICE_ERROR_PROTO));
+-          break;
+-        }
+-      fpi_ssm_next_state (ssm);
+-      break;
+-
+-    case CLEAR_ERASE:
+-      {
+-        gsize cmd_len;
+-        guint8 *cmd = validity_db_build_cmd_erase_flash (VALIDITY_DB_PARTITION,
+-                                                         &cmd_len);
+-        vcsfw_tls_cmd_send (self, ssm, cmd, cmd_len, NULL);
+-        g_free (cmd);
+-      }
+-      break;
+-
+-    case CLEAR_ERASE_RECV:
+-      if (self->cmd_response_status != VCSFW_STATUS_OK)
+-        {
+-          fp_warn ("clear_storage: erase_flash(%d) failed: 0x%04x",
+-                   VALIDITY_DB_PARTITION, self->cmd_response_status);
+-          fpi_ssm_mark_failed (ssm,
+-                               fpi_device_error_new (FP_DEVICE_ERROR_PROTO));
+-          break;
+-        }
+-      fp_info ("clear_storage: erased DB partition %d (reclaimed flash)",
+-               VALIDITY_DB_PARTITION);
+-      fpi_ssm_next_state (ssm);
+-      break;
+-
+-    case CLEAR_CLEANUPS:
+-      {
+-        gsize cmd_len;
+-        guint8 *cmd = validity_db_build_cmd_call_cleanups (&cmd_len);
+-        vcsfw_tls_cmd_send (self, ssm, cmd, cmd_len, NULL);
+-        g_free (cmd);
+-      }
+-      break;
+-
+-    case CLEAR_CLEANUPS_RECV:
+-      fpi_ssm_next_state (ssm);
+-      break;
+-
+-    case CLEAR_DONE:
+-      fpi_ssm_mark_completed (ssm);
+-      break;
+-    }
+-}
+-
+-static void
+-clear_ssm_done (FpiSsm   *ssm,
+-                FpDevice *dev,
+-                GError   *error)
+-{
+-  FpiDeviceValidity *self = FPI_DEVICE_VALIDITY (dev);
+-
+-  validity_user_storage_clear (&self->list_storage);
+-  fpi_device_clear_storage_complete (dev, validity_map_removed_error (error));
+-}
+-
+-void
+-validity_clear_storage (FpDevice *device)
+-{
+-  FpiDeviceValidity *self = FPI_DEVICE_VALIDITY (device);
+-  FpiSsm *ssm;
+-
+-  G_DEBUG_HERE ();
+-
+-  if (self->emulation_prints)
+-    {
+-      emulation_clear_storage (device);
+-      return;
+-    }
+-
+-  ssm = fpi_ssm_new (device, clear_run_state, CLEAR_NUM_STATES);
+-  fpi_ssm_start (ssm, clear_ssm_done);
+-}
+diff --git a/tests/test-validity.c b/tests/test-validity.c
+index 892fdb4..6693466 100644
+--- a/tests/test-validity.c
++++ b/tests/test-validity.c
+@@ -4092,27 +4092,11 @@ test_psk_python_validity_kat (void)
+   validity_tls_free (&tls);
+ }
+
+-/* ================================================================
+- * Test: reading the DMI files, stripping, and the fallback
+- *
+- * Same behaviour as python-validity's Tls.__init__: both values are
+- * stripped, a blank value is used as an empty string, and if either
+- * file cannot be read both values become "VirtualBox" / "0".
+- *
+- * On success the whole debug line is matched, so it has to name the
+- * stripped product and must not contain the serial.
+- * ================================================================ */
+-#define KAT_HP_LOG_PRESENT \
+-  "PSK derived from DMI: product=\"" KAT_HP_NAME "\", serial present"
+-#define KAT_HP_LOG_EMPTY \
+-  "PSK derived from DMI: product=\"" KAT_HP_NAME "\", serial empty"
+-
++/* RidgeKey reads the existing pairing identity from two local files. */
+ static void
+-check_psk_from_files (const gchar  *name_content,   /* NULL: no file */
+-                      const gchar  *serial_content, /* NULL: no file */
+-                      const gchar  *want_log,       /* NULL: fallback */
+-                      const guint8 *want_enc,
+-                      const guint8 *want_val)
++check_psk_from_files (const gchar *name_content,
++                      const gchar *serial_content,
++                      gboolean     expect_success)
+ {
+   g_autofree gchar *tmpdir = g_dir_make_tmp ("validity-dmi-XXXXXX", NULL);
+
+@@ -4129,17 +4113,12 @@ check_psk_from_files (const gchar  *name_content,   /* NULL: no file */
+     g_assert_true (g_file_set_contents (serial_path, serial_content, -1,
+                                         NULL));
+
+-  if (want_log)
+-    g_test_expect_message ("libfprint-validity", G_LOG_LEVEL_DEBUG, want_log);
+-  else
+-    g_test_expect_message ("libfprint-validity", G_LOG_LEVEL_WARNING,
+-                           "*fallback identity*");
+-
+   ValidityTlsState tls;
+   psk_kat_init (&tls);
+-  validity_tls_derive_psk_from_files (&tls, name_path, serial_path);
+-  g_test_assert_expected_messages ();
+-  check_psk (&tls, want_enc, want_val);
++  gboolean ok = validity_tls_derive_psk_from_files (&tls, name_path, serial_path);
++  g_assert_cmpint (ok, ==, expect_success);
++  if (ok)
++    check_psk (&tls, kat_hp_enc, kat_hp_val);
+   validity_tls_free (&tls);
+
+   g_remove (name_path);
+@@ -4150,23 +4129,13 @@ check_psk_from_files (const gchar  *name_content,   /* NULL: no file */
+ static void
+ test_psk_from_files (void)
+ {
+-  /* sysfs values end in a newline */
+-  check_psk_from_files (KAT_HP_NAME "\n", KAT_HP_SERIAL "\n",
+-                        KAT_HP_LOG_PRESENT, kat_hp_enc, kat_hp_val);
+-  check_psk_from_files ("  " KAT_HP_NAME " \n", " " KAT_HP_SERIAL "\t\n",
+-                        KAT_HP_LOG_PRESENT, kat_hp_enc, kat_hp_val);
+-
+-  /* Blank SMBIOS serial: sysfs shows a bare newline, used as "" */
+-  check_psk_from_files (KAT_HP_NAME "\n", "\n",
+-                        KAT_HP_LOG_EMPTY, kat_hp_noserial_enc,
+-                        kat_hp_noserial_val);
+-
+-  /* Either file unreadable: both values fall back */
+-  check_psk_from_files (KAT_HP_NAME "\n", NULL, NULL,
+-                        kat_vbox_enc, kat_vbox_val);
+-  check_psk_from_files (NULL, KAT_HP_SERIAL "\n", NULL,
+-                        kat_vbox_enc, kat_vbox_val);
+-  check_psk_from_files (NULL, NULL, NULL, kat_vbox_enc, kat_vbox_val);
++  check_psk_from_files (KAT_HP_NAME "\n", KAT_HP_SERIAL "\n", TRUE);
++  check_psk_from_files ("  " KAT_HP_NAME " \n", " " KAT_HP_SERIAL "\t\n", TRUE);
++  check_psk_from_files (KAT_HP_NAME, "\n", FALSE);
++  check_psk_from_files (" ", KAT_HP_SERIAL, FALSE);
++  check_psk_from_files (KAT_HP_NAME, NULL, FALSE);
++  check_psk_from_files (NULL, KAT_HP_SERIAL, FALSE);
++  check_psk_from_files (NULL, NULL, FALSE);
+ }
+
+ /* ================================================================

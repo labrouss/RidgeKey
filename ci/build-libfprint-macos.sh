@@ -16,7 +16,7 @@
 # would also erase Windows Hello / BIOS prints. The build fails if that patch is not in effect.
 # clear-storage is never shipped.
 #
-# Env overrides: PREFIX WORK DIST LIBUSB_VER GLIB_TAG GUSB_TAG LIBFPRINT_TAG PKGCONF_TAG FORCE_PKGCONF=1
+# Env overrides: PREFIX WORK DIST LIBUSB_VER GLIB_TAG GUSB_TAG PKGCONF_TAG FORCE_PKGCONF=1
 # Written for /bin/bash 3.2 (macOS default).
 
 set -euo pipefail
@@ -34,7 +34,7 @@ LIBUSB_VER="${LIBUSB_VER:-1.0.30}"
 PKGCONF_TAG="${PKGCONF_TAG:-pkgconf-2.3.0}"
 GLIB_TAG="${GLIB_TAG:-2.84.0}"
 GUSB_TAG="${GUSB_TAG:-0.3.10}"          # 0.3.x: no json-glib dependency
-LIBFPRINT_TAG="${LIBFPRINT_TAG:-v1.94.10}"
+source "$HERE/validity-macos.sh"
 
 LIBUSB_URL="https://github.com/libusb/libusb/releases/download/v$LIBUSB_VER/libusb-$LIBUSB_VER.tar.bz2"
 PKGCONF_URL="https://github.com/pkgconf/pkgconf.git"
@@ -46,7 +46,7 @@ LIBFPRINT_URL="https://gitlab.freedesktop.org/libfprint/libfprint.git"
 EXAMPLES="enroll verify identify manage-prints"   # never clear-storage
 # Match-on-chip drivers only (prints live on the sensor, like the 840 G8's Synaptics). Every one
 # is checked below for whole-store erase paths (patches/libfprint/0001 + 0004).
-DRIVERS="${DRIVERS:-synaptics,goodixmoc,elanmoc,fpcmoc,egismoc,focaltech_moc,realtek}"
+DRIVERS="synaptics,goodixmoc,elanmoc,fpcmoc,egismoc,focaltech_moc,realtek,validity"
 RK_VER="$(sed -n 's/^#define RK_VERSION *"\(.*\)"/\1/p' "$REPO/src/common/ridgekey-protocol.h")"
 [ -n "$RK_VER" ] || { echo "cannot read RK_VERSION from src/common/ridgekey-protocol.h"; exit 1; }
 BUNDLE_NAME="ridgekey-$RK_VER-macos-$ARCH"
@@ -110,10 +110,10 @@ apply_patches() {
   local src=$1 p drv="$1/libfprint/drivers/synaptics/synaptics.c"
   [ -d "$PATCHES" ] || die "patch dir $PATCHES missing"
   for p in "$PATCHES"/*.patch; do
-    if patch -p1 -d "$src" --dry-run -R -s -f < "$p" >/dev/null 2>&1; then
+    if patch -F 0 -p1 -d "$src" --dry-run -R -s -f < "$p" >/dev/null 2>&1; then
       echo "    already applied: $(basename "$p")"
     else
-      patch -p1 -d "$src" --forward -s < "$p" || die "patch $(basename "$p") does not apply to libfprint $LIBFPRINT_TAG"
+      patch -F 0 -p1 -d "$src" --forward -s < "$p" || die "patch $(basename "$p") does not apply to libfprint $LIBFPRINT_TAG"
       echo "    applied: $(basename "$p")"
     fi
   done
@@ -148,7 +148,13 @@ apply_patches() {
     || die "SAFETY: realtek delete-all guard missing"
   [ "$(grep -c 'elanmoc_remove_all_cmd' "$src/libfprint/drivers/elanmoc/elanmoc.c")" = 0 ] \
     || die "SAFETY: elanmoc now uses remove_all_cmd - review before building"
-  echo "    safety verified: goodixmoc, elanmoc, fpcmoc, egismoc, focaltech_moc, realtek - no whole-store erase"
+  grep -q 'refusing to send the focaltech_moc delete-all' "$src/libfprint/drivers/focaltech_moc/focaltech_moc.c" || die "SAFETY: focaltech_moc delete-all guard missing"
+  local validity="$src/libfprint/drivers/validity"
+  grep -q 'self->pair_state.check_only = TRUE' "$validity/validity.c" || die "Validity provisioning guard missing"
+  if grep -Eq 'validity_db_build_cmd_erase_flash|delete_reclaim' "$validity/validity_verify.c"; then
+    die "Validity can still erase the whole database"
+  fi
+  echo "    safety verified: no whole-store erase in the shipped drivers"
 }
 
 # Make every Mach-O in a bundle reference siblings via @rpath; fail on any foreign dependency.
@@ -245,11 +251,12 @@ fetch libgusb "$GUSB_URL" "$GUSB_TAG" GUSB_TAG
 build_meson gusb "$WORK/libgusb" docs=false introspection=false tests=false vapi=false
 
 log "libfprint $LIBFPRINT_TAG ($DRIVERS) + RidgeKey patches"
-fetch libfprint "$LIBFPRINT_URL" "$LIBFPRINT_TAG" LIBFPRINT_TAG
+prepare_validity
 apply_patches "$WORK/libfprint"
 build_meson libfprint "$WORK/libfprint" \
   drivers="$DRIVERS" introspection=false udev_rules=disabled udev_hwdb=disabled \
   gtk-examples=false doc=false installed-tests=false tod=false
+run meson test -C "$WORK/libfprint/_build" --no-rebuild --suite unit-tests --print-errorlogs
 
 # Supported USB IDs of exactly the drivers built (libfprint's own tool): for the installer's
 # reader check, the app and the docs. "vvvv:pppp | Driver name" per line.
@@ -257,7 +264,7 @@ SUPPORTED="$WORK/supported-devices.txt"
 "$WORK/libfprint/_build/libfprint/fprint-list-supported-devices" 2>/dev/null \
   | grep -E '^[0-9a-f]{4}:[0-9a-f]{4} \| ' > "$SUPPORTED" || true
 [ -s "$SUPPORTED" ] || die "could not list the supported devices"
-grep -q '^06cb:00f0 ' "$SUPPORTED" || die "06cb:00f0 missing from the supported devices"
+check_supported_devices "$SUPPORTED" || die "USB reader compatibility check failed"
 echo "    $(wc -l < "$SUPPORTED" | tr -d ' ') supported USB readers:"
 cut -d'|' -f2 "$SUPPORTED" | sort | uniq -c | sed 's/^/     /'
 
@@ -265,12 +272,14 @@ log "RidgeKey $RK_VER (ridgekeyd, ridgekeyctl)"
 rm -rf "$WORK/ridgekey-build"
 run meson setup "$WORK/ridgekey-build" "$REPO/src" --prefix="$PREFIX" --libdir=lib --buildtype=debugoptimized
 run meson compile -C "$WORK/ridgekey-build"
+run bash "$REPO/tests/validity/run.sh"
 run meson install -C "$WORK/ridgekey-build" --quiet
 
 log "Bundle $BUNDLE_NAME"
 BUNDLE="$WORK/bundle/$BUNDLE_NAME"
 rm -rf "$WORK/bundle"; mkdir -p "$BUNDLE/bin" "$BUNDLE/lib" "$BUNDLE/licenses" "$BUNDLE/patches"
 cp -a "$PREFIX"/lib/*.dylib "$BUNDLE/lib/"
+bundle_validity_data "$BUNDLE/lib/validity"
 cp -a "$PREFIX/include" "$BUNDLE/"
 mkdir -p "$BUNDLE/lib/pkgconfig"
 for pc in "$PREFIX"/lib/pkgconfig/*.pc; do
@@ -387,6 +396,9 @@ cp "$PATCHES"/*.patch "$BUNDLE/patches/"
 cp "$REPO/LICENSE" "$BUNDLE/LICENSE"
 cp "$SUPPORTED" "$BUNDLE/supported-devices.txt"
 license_copy "$WORK/libfprint" libfprint
+cp "$WORK/openssl/LICENSE.txt" "$BUNDLE/licenses/openssl-LICENSE.txt"
+license_copy "$WORK/validity-data" validity-data
+cp "$WORK/validity-data/README.md" "$BUNDLE/licenses/validity-data-README.md"
 license_copy "$WORK/glib" glib
 license_copy "$WORK/libgusb" gusb
 license_copy "$WORK/libusb" libusb
@@ -401,7 +413,7 @@ done
   echo
   echo "Sources (LGPL-2.1+ components; corresponding source = these tags + patches/):"
   echo "  libusb    $LIBUSB_VER  $LIBUSB_URL"
-  for n in glib libgusb libfprint; do
+  for n in glib libgusb libfprint openssl validity-data; do
     echo "  $n  $(git -C "$WORK/$n" describe --tags --always 2>/dev/null) $(git -C "$WORK/$n" rev-parse HEAD) $(git -C "$WORK/$n" remote get-url origin)"
   done
   echo
